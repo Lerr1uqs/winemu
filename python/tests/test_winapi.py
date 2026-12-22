@@ -198,3 +198,21 @@ def test_virtual_protect_updates_image_page_and_returns_old_flags(pe_images: Pat
     assert emu.call(protect, address, 1, Protection.READ_EXECUTE, output) == 1
     assert int.from_bytes(emu.read(output, 4), "little") == Protection.READ
     assert emu.call(address, 8) == 15
+
+
+def test_process_pseudohandle_and_com_apartment_aliases() -> None:
+    """[TEST] ole32 和 combase 共享同一线程的 COM apartment 引用计数。"""
+    emu = Emulator()
+    current_process = emu.resolve("kernel32.dll", "GetCurrentProcess")
+    ole_init = emu.resolve("ole32.dll", "CoInitializeEx")
+    base_init = emu.resolve("combase.dll", "CoInitializeEx")
+    base_uninit = emu.resolve("combase.dll", "CoUninitialize")
+
+    assert emu.call(current_process) == 0xFFFFFFFFFFFFFFFF
+    assert emu.call(ole_init, 0, 2) == 0
+    assert emu.call(base_init, 0, 2) == 1
+    assert emu.call(base_init, 0, 0) == 0x80010106
+    emu.call(base_uninit)
+    assert emu.call(ole_init, 0, 0) == 0x80010106
+    emu.call(base_uninit)
+    assert emu.call(ole_init, 0, 0) == 0

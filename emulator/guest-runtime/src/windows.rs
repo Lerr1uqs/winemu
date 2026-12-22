@@ -67,6 +67,11 @@ impl ApiRegistry {
                 registry.register(library, Symbol::Name(name.into()), Route::Builtin(builtin))?;
             }
         }
+        for library in ["ole32.dll", "combase.dll"] {
+            for &(name, builtin) in Builtin::COM_EXPORTS {
+                registry.register(library, Symbol::Name(name.into()), Route::Builtin(builtin))?;
+            }
+        }
         Ok(registry)
     }
 
@@ -286,6 +291,19 @@ impl GuestRuntime {
     pub(crate) fn builtin(&mut self, api: Builtin) -> Result<Effect, Error> {
         let result = match api {
             Builtin::ProcessId => u64::from(PROCESS_ID),
+            Builtin::CurrentProcess => u64::MAX,
+            Builtin::ComInitialize => {
+                let reserved = self.win_arg(0)?;
+                let flags = dword(self.win_arg(1)?);
+                u64::from(
+                    self.apartments
+                        .initialize(self.scheduler.current, reserved, flags),
+                )
+            }
+            Builtin::ComUninitialize => {
+                self.apartments.uninitialize(self.scheduler.current);
+                0
+            }
             Builtin::ThreadId => u64::from(self.scheduler.current),
             Builtin::LastError => u64::from(self.last_error()?),
             Builtin::SetLastError => {

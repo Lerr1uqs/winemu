@@ -1,13 +1,18 @@
-"""验证 assets/TestcaseCtfTuringSDK.dll 的初始化、工厂导出和重定位。"""
+"""验证 Turing SDK DLL 的初始化、工厂导出及 item 的 Win32 API 依赖。"""
 
 import argparse
-from collections.abc import Iterator
+from base64 import b64encode
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from dataclasses import asdict, dataclass
+import json
 import os
 from pathlib import Path
 import re
 import struct
 import subprocess
 import time
+from typing import Literal, TypeAlias
 from uuid import UUID
 
 from winemu import CallContext, Emulator, Module, WinEmuError
@@ -15,6 +20,31 @@ from winemu import CallContext, Emulator, Module, WinEmuError
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DLL = ROOT / "assets" / "TestcaseCtfTuringSDK.dll"
 FACTORY_IID = UUID("2aee0867-3819-4edb-b2e6-5c0a429ee887").bytes_le
+
+
+Import: TypeAlias = tuple[str, str | int]
+ITEM_TABLE_RVA = 0x1B1BF8
+
+
+class MissingImport(WinEmuError):
+    """实际执行到未实现的 Windows 导入时，带上准确的 IAT 身份。"""
+
+    def __init__(self, library: str, symbol: str | int, caller: int):
+        """保留供批量验收汇总的导入与调用方。"""
+        self.api = f"{library.lower()}!{symbol}"
+        super().__init__(f"该用例缺少 {self.api}，调用方 {caller:#x}")
+
+
+@dataclass(frozen=True)
+class ItemResult:
+    """记录一次 callback 的 Win32 依赖和退出状态。"""
+
+    item: int
+    status: Literal["returned", "missing_api", "guest_error"]
+    apis: list[str]
+    missing: str | None = None
+    error: str | None = None
+    dropped_events: int = 0
 
 
 def install_host_timers(emu: Emulator) -> None:
@@ -94,6 +124,16 @@ def install_crt_environment(emu: Emulator, dll: Path) -> None:
             return capacity
         return length
 
+    @emu.hook_api("kernel32.dll", "GetSystemDirectoryW")
+    def system_directory(ctx: CallContext) -> int:
+        """返回这个 guest 的 Windows 系统目录和所需 UTF-16 容量。"""
+        path = r"C:\Windows\System32"
+        needed = len(path) + 1
+        if ctx.arg(1) < needed:
+            return needed
+        ctx.write(ctx.arg(0), (path + "\0").encode("utf-16le"))
+        return len(path)
+
     @emu.hook_api("kernel32.dll", "GetFileType")
     def file_type(ctx: CallContext) -> int:
         """标准输出和错误输出对应 WinEmu 的捕获通道。"""
@@ -140,6 +180,35 @@ def install_crt_environment(emu: Emulator, dll: Path) -> None:
         return len(encoded)
 
 
+def install_binary_encoding(emu: Emulator) -> None:
+    """为用例用到的二进制文本编码提供标准 Base64 实现。"""
+    @emu.hook_api("crypt32.dll", "CryptBinaryToStringA")
+    def binary_to_base64(ctx: CallContext) -> int:
+        """实现 BASE64 | NOCRLF，以及 Windows 的容量查询和回写。"""
+        address, size, flags, output, capacity_slot = (ctx.arg(i) for i in range(5))
+        flags &= 0xFFFFFFFF
+        if flags != 0x40000001:
+            raise WinEmuError(f"案例未实现 CryptBinaryToStringA 格式 {flags:#x}")
+        if address == 0 or capacity_slot == 0:
+            ctx.last_error = 87
+            return 0
+        size &= 0xFFFFFFFF
+        encoded_size = (size + 2) // 3 * 4
+        if output == 0:
+            ctx.write(capacity_slot, (encoded_size + 1).to_bytes(4, "little"))
+            return 1
+        capacity = int.from_bytes(ctx.read(capacity_slot, 4), "little")
+        if capacity <= encoded_size:
+            ctx.write(capacity_slot, (encoded_size + 1).to_bytes(4, "little"))
+            ctx.last_error = 234
+            return 0
+        encoded = b64encode(ctx.read(address, size))
+        ctx.write(output, encoded + bytes(1))
+        ctx.write(capacity_slot, encoded_size.to_bytes(4, "little"))
+        return 1
+
+
+
 def install_crt_synchronization(emu: Emulator) -> None:
     """提供 DLL 初始化与单例构造使用的临界区、FLS 和事件状态。"""
     fibers: dict[int, int] = {}
@@ -158,6 +227,21 @@ def install_crt_synchronization(emu: Emulator) -> None:
         """构造该案例使用的 x64 RTL_CRITICAL_SECTION。"""
         ctx.write(ctx.arg(0), struct.pack("<QiiQQQ", 0, -1, 0, 0, 0, ctx.arg(1)))
         return 1
+
+    @emu.hook_api("kernel32.dll", "InitializeCriticalSection")
+    def initialize_default_critical(ctx: CallContext) -> int:
+        """建立使用默认自旋计数的临界区。"""
+        ctx.write(ctx.arg(0), struct.pack("<QiiQQQ", 0, -1, 0, 0, 0, 0))
+        return 0
+
+    @emu.hook_api("kernel32.dll", "DeleteCriticalSection")
+    def delete_critical(ctx: CallContext) -> int:
+        """销毁未被任何 guest 线程持有的临界区。"""
+        address = ctx.arg(0)
+        if ctx.read(address + 12, 4) != bytes(4):
+            raise WinEmuError(f"销毁了仍被持有的临界区，地址 {address:#x}")
+        ctx.write(address, bytes(40))
+        return 0
 
     @emu.hook_api("kernel32.dll", "EnterCriticalSection")
     def enter_critical(ctx: CallContext) -> int:
@@ -232,7 +316,7 @@ def install_crt_synchronization(emu: Emulator) -> None:
         return set_event_state(ctx, False)
 
 
-def pe_imports(path: Path) -> Iterator[tuple[str, str | int]]:
+def pe_imports(path: Path) -> Iterator[Import]:
     """从 LLVM 的 PE 导入视图读取实际导入的 DLL 和符号。"""
     tool = os.environ.get("WINEMU_LLVM_READOBJ", "llvm-readobj")
     data = subprocess.check_output([tool, "--coff-imports", str(path)], text=True)
@@ -245,9 +329,9 @@ def pe_imports(path: Path) -> Iterator[tuple[str, str | int]]:
             yield library, symbol.group(1) or int(symbol.group(2))
 
 
-def register_unreached_imports(emu: Emulator, dll: Path) -> None:
+def register_unreached_imports(emu: Emulator, imports: Iterable[Import]) -> None:
     """让未覆盖的其他导入可以绑定，并在被实际调用时报告精确的缺口。"""
-    for library, export in pe_imports(dll):
+    for library, export in imports:
         try:
             emu.resolve(library, export)
         except WinEmuError:
@@ -255,7 +339,7 @@ def register_unreached_imports(emu: Emulator, dll: Path) -> None:
             def unsupported(ctx: CallContext, *, library: str = library, export: str | int = export) -> int:
                 """在未实现的导入入口终止当前调用。"""
                 caller = int.from_bytes(ctx.read(ctx.reg("rsp"), 8), "little")
-                raise WinEmuError(f"该用例缺少 {library}!{export}，调用方 {caller:#x}")
+                raise MissingImport(library, export, caller)
 
 
 def verify_factory(emu: Emulator, module: Module) -> None:
@@ -284,21 +368,119 @@ def verify_factory(emu: Emulator, module: Module) -> None:
     emu.free(pair)
 
 
+def guest_pointer(emu: Emulator, address: int) -> int:
+    """读取 guest x64 指针。"""
+    return int.from_bytes(emu.read(address, 8), "little")
+
+
+def item_functions(emu: Emulator, module: Module) -> dict[int, tuple[int, int]]:
+    """遍历 SDK 的 MSVC 无序映射，读取 item ID、函数对象和调用入口。"""
+    table = module.base + ITEM_TABLE_RVA
+    sentinel, count = struct.unpack("<QQ", emu.read(table + 8, 16))
+    node, tail = struct.unpack("<QQ", emu.read(sentinel, 16))
+    previous = sentinel
+    items: dict[int, tuple[int, int]] = {}
+    for _ in range(count):
+        if node == sentinel:
+            raise WinEmuError("item 表的链表长度与计数不符")
+        following, predecessor, item = struct.unpack("<QQi", emu.read(node, 20))
+        if predecessor != previous or item in items:
+            raise WinEmuError("item 表的节点链接或 ID 无效")
+        # 节点保存 MSVC std::function；其类型擦除对象的虚表第三项负责调用。
+        function = guest_pointer(emu, node + 0x50)
+        vtable = guest_pointer(emu, function)
+        invoke = guest_pointer(emu, vtable + 0x10)
+        if not module.base <= invoke < module.base + module.size:
+            raise WinEmuError(f"item {item} 的回调不在测试映像内")
+        items[item] = (function, invoke)
+        previous, node = node, following
+    if not items or node != sentinel or previous != tail:
+        raise WinEmuError("item 表为空，或首尾节点与计数不一致")
+    return items
+
+
+def prepare(dll: Path, imports: Iterable[Import], occupant: Path | None) -> tuple[Emulator, Module]:
+    """装载一个独立的测试进程，注册明确范围内的 Win32 语义。"""
+    emu = Emulator(command_line=r"C:\winemu\fixture.exe")
+    if occupant:
+        emu.load(occupant)
+    install_host_timers(emu)
+    install_crt_environment(emu, dll)
+    install_crt_synchronization(emu)
+    install_binary_encoding(emu)
+    register_unreached_imports(emu, imports)
+    return emu, emu.load(dll, initialize=False)
+
+
+def audit_item(emu: Emulator, item: int, entry: tuple[int, int]) -> ItemResult:
+    """调用真实 item 回调，保留 API 轨迹和退出状态。"""
+    emu.take_events()
+    function, invoke = entry
+    # x64 MSVC 使用 RDX 指向 32 字节 std::string 的隐藏返回区。
+    output = emu.allocate(32)
+    status: Literal["returned", "missing_api", "guest_error"] = "returned"
+    missing = None
+    error = None
+    try:
+        if emu.call(invoke, function, output) != output:
+            raise WinEmuError("回调没有返回 std::string 的返回区地址")
+    except MissingImport as failure:
+        status, missing, error = "missing_api", failure.api, str(failure)
+    except WinEmuError as failure:
+        status, error = "guest_error", str(failure)
+    events, dropped = emu.take_events()
+    apis = list(dict.fromkeys(event.name for event in events if event.kind == "api" and event.name))
+    return ItemResult(item=item, status=status, apis=apis, missing=missing, error=error, dropped_events=dropped)
+
+
+def audit_items(dll: Path, imports: tuple[Import, ...], occupant: Path | None) -> list[ItemResult]:
+    """遍历实际注册的全部 item，在单项失败后用新进程继续验收。"""
+    initial, reference = prepare(dll, imports, occupant)
+    initial.initialize()
+    identifiers = sorted(item_functions(initial, reference))
+    results = []
+    for item in identifiers:
+        emu, module = prepare(dll, imports, occupant)
+        emu.initialize()
+        result = audit_item(emu, item, item_functions(emu, module)[item])
+        results.append(result)
+        print(f"item {item:<5} {result.status:<12} {result.error or ''}")
+    return results
+
+
+def print_summary(results: list[ItemResult], report: Path | None) -> None:
+    """汇总首个未实现的 API，另存可重复比对的验收结果。"""
+    counts = Counter(item.status for item in results)
+    missing = Counter(item.missing for item in results if item.missing is not None)
+    print(f"共 {len(results)} 项，正常返回 {counts['returned']}，"
+          f"缺少 API {counts['missing_api']}，其他执行错误 {counts['guest_error']}")
+    for api, occurrences in sorted(missing.items(), key=lambda entry: (-entry[1], entry[0])):
+        print(f"  {occurrences:3}  {api}")
+    if report is not None:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps({
+            "counts": counts,
+            "first_missing_apis": missing,
+            "items": [asdict(item) for item in results],
+        }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"报告 {report}")
+
+
 def main() -> None:
     """从 PE 装载运行到工厂返回，可选验证首选基址冲突。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dll", type=Path, default=DEFAULT_DLL)
     parser.add_argument("--occupy-with", type=Path, help="先加载该 DLL，以验证测试库的重定位")
+    parser.add_argument("--items", action="store_true", help="逐项审计 DLL 注册的全部 item")
+    parser.add_argument("--report", type=Path, help="将 --items 的审计结果写成 JSON")
     args = parser.parse_args()
-    emu = Emulator(command_line=r"C:\winemu\fixture.exe")
-    if args.occupy_with:
-        occupied = emu.load(args.occupy_with)
-        print(f"先装载 {occupied.name}  base={occupied.base:#x}")
-    install_host_timers(emu)
-    install_crt_environment(emu, args.dll)
-    install_crt_synchronization(emu)
-    register_unreached_imports(emu, args.dll)
-    module = emu.load(args.dll, initialize=False)
+    imports = tuple(pe_imports(args.dll))
+    if args.items:
+        print_summary(audit_items(args.dll, imports, args.occupy_with), args.report)
+        return
+    if args.report is not None:
+        parser.error("--report 需要与 --items 一起使用")
+    emu, module = prepare(args.dll, imports, args.occupy_with)
     with emu.trace(module.base, module.base + module.size, limit=200_000) as trace:
         emu.initialize()
         print(f"{module.name}  base={module.base:#x}  TLS 和 DllMain 初始化成功")

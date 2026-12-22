@@ -203,6 +203,7 @@ pub struct GuestRuntime {
     events_dropped: u64,
     output_bytes: usize,
     registry: registry::Registry,
+    apartments: winemu_windows::com::Apartments,
     files: winemu_windows::files::Files,
     environment: BTreeMap<String, String>,
     command_line: [u64; 2],
@@ -242,6 +243,7 @@ impl GuestRuntime {
             events_dropped: 0,
             output_bytes: 0,
             registry: registry::Registry::default(),
+            apartments: winemu_windows::com::Apartments::default(),
             files: winemu_windows::files::Files::default(),
             environment: BTreeMap::new(),
             command_line: [0; 2],
@@ -895,6 +897,7 @@ impl GuestRuntime {
         self.record(GuestEvent::ThreadExited { id: from, code });
         let (teb, stack_top) = self.scheduler.layout();
         self.scheduler.finish(&mut self.cpu, code)?;
+        self.apartments.thread_exited(from);
         self.release_thread_tls(from)?;
         self.cpu.unmap(teb, PAGE_SIZE)?;
         self.cpu.unmap(stack_top - STACK_SIZE, STACK_SIZE)?;

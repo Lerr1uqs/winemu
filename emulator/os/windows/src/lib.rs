@@ -1,6 +1,7 @@
 //! Windows x64 单进程、单线程的 guest 环境及内置 API 声明。
 
 pub mod apiset;
+pub mod com;
 pub mod files;
 pub mod registry;
 
@@ -107,6 +108,9 @@ impl Process {
 #[derive(Clone, Copy, Debug)]
 pub enum Builtin {
     ProcessId,
+    CurrentProcess,
+    ComInitialize,
+    ComUninitialize,
     ThreadId,
     LastError,
     SetLastError,
@@ -158,6 +162,10 @@ impl Builtin {
         ("calloc", Self::Calloc),
         ("free", Self::Free),
     ];
+    pub const COM_EXPORTS: &'static [(&'static str, Self)] = &[
+        ("CoInitializeEx", Self::ComInitialize),
+        ("CoUninitialize", Self::ComUninitialize),
+    ];
     pub const REGISTRY_EXPORTS: &'static [(&'static str, Self)] = &[
         ("RegOpenKeyExA", Self::RegistryOpen(false)),
         ("RegOpenKeyExW", Self::RegistryOpen(true)),
@@ -171,6 +179,7 @@ impl Builtin {
     ];
     pub const EXPORTS: &'static [(&'static str, Self)] = &[
         ("GetCurrentProcessId", Self::ProcessId),
+        ("GetCurrentProcess", Self::CurrentProcess),
         ("GetCurrentThreadId", Self::ThreadId),
         ("GetLastError", Self::LastError),
         ("SetLastError", Self::SetLastError),

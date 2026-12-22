@@ -33,6 +33,14 @@ uv run python cases/turing_sdk.py --occupy-with build/fixtures/leaf.dll
 
 此用例在 Python 中补齐命中的 Windows CRT 和同步 API。时间查询由宿主时钟提供，虚拟时钟待实现。其余导入若被实际调用会带模块名、API 和 caller 报错。直接使用本机完整 System32 时，依赖 `kernel32.dll` 的延迟导入仍待支持。
 
+在同一个脚本里可以逐项运行 DLL 注册的回调，检查实际触发的 Windows 接口。
+
+```sh
+uv run python cases/turing_sdk.py --items --report build/turing-items.json
+```
+
+每项在独立 guest 中运行，报告包含 item ID、正常返回或故障状态、实际 API 调用以及首个缺失的导入。正常返回表示函数按 ABI 完成，业务数据有效性需要单独验证。审计记录只包含执行状态和 API 元数据。
+
 ## Python 入口
 
 ```python
@@ -78,10 +86,10 @@ API hook 里的 `ctx.call` 会在 Unicorn 停止后开启另一段执行。调�
 ## 支持范围
 
 - PE32+ AMD64 用户态 EXE/DLL。支持基址冲突后的 DIR64 修正、静态导入的多 DLL 装载、导出转发、静态 TLS 和 DLL 初始化。默认从目标目录、`dll_dirs` 和 `system32` 查找 DLL。
-- Win32 API 首批实现覆盖进程身份、命令行、环境变量、模块句柄和动态装载、线程调度和等待、页分配、堆的基本分配、注册表、只读文件和标准输出。A 版字符串按 UTF-8 投影，W 版按 UTF-16LE 投影。
+- Win32 API 首批实现覆盖进程身份、命令行、环境变量、模块句柄和动态装载、线程调度和等待、COM apartment 初始化、页分配、堆的基本分配、注册表、只读文件和标准输出。A 版字符串按 UTF-8 投影，W 版按 UTF-16LE 投影。
 - 线程在一个宿主线程内按指令时间片调度，使用独立的栈、TEB、LastError 和 TLS。当前支持线程句柄等待、`Sleep` 和有限超时。
 - 静态加载遇到缺失导入会给出 DLL 和符号名。普通 DLL 可用 Python 补环境或从已配置的目录取得。真实系统库已验收的路径是 System32 的 `ntdll.dll!RtlCompareMemory`。
-- 当前尚缺完整 NT syscall、SEH/unwind、延迟导入、API-set 的按导入者覆盖、PEB 模块链表、GUI/COM 及完整 Windows API 覆盖。调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。页保护实现覆盖显式分配区间，Win32 的虚拟内存、文件和注册表 API 是子集。
+- 当前尚缺完整 NT syscall、SEH/unwind、延迟导入、API-set 的按导入者覆盖、PEB 模块链表、GUI/COM 对象激活及完整 Windows API 覆盖。调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。页保护实现覆盖显式分配区间，Win32 的虚拟内存、文件和注册表 API 是子集。
 - 验收宿主为 Linux/WSL。Windows 和 macOS 宿主的发行构建与验证仍待完成。
 
 [设计说明](design.md) · [结构和执行流程](visualized/index.html)
