@@ -1,0 +1,236 @@
+//! 单宿主线程上的确定性 Windows guest 线程调度。
+
+use std::collections::BTreeMap;
+
+use winemu_backend_unicorn::{CpuState, Machine};
+use winemu_windows::{TEB_ADDRESS, THREAD_ID};
+
+use crate::{Error, STACK_TOP, abi};
+
+pub(crate) const QUANTUM: u64 = 1_000;
+pub(crate) const WAIT_TIMEOUT: u64 = 258;
+
+enum State {
+    Inactive,
+    Running,
+    Ready(CpuState),
+    Suspended(CpuState),
+    Waiting(CpuState, Wait),
+    Exited(u32),
+}
+
+/// 等待目标与虚拟毫秒截止时间。
+#[derive(Clone, Copy)]
+pub(crate) struct Wait {
+    pub(crate) target: Option<u32>,
+    pub(crate) deadline: Option<u64>,
+}
+
+struct Thread {
+    state: State,
+    handle_open: bool,
+    teb: u64,
+    stack_top: u64,
+}
+
+pub(crate) struct Scheduler {
+    threads: BTreeMap<u32, Thread>,
+    pub(crate) current: u32,
+    next: u32,
+    pub(crate) clock: u64,
+}
+
+impl Scheduler {
+    /// 建立主线程，后续线程由 `CreateThread` 发布。
+    pub(crate) fn new() -> Self {
+        let main = Thread {
+            state: State::Inactive,
+            handle_open: false,
+            teb: TEB_ADDRESS,
+            stack_top: STACK_TOP,
+        };
+        Self {
+            threads: BTreeMap::from([(THREAD_ID, main)]),
+            current: THREAD_ID,
+            next: THREAD_ID + 1,
+            clock: 0,
+        }
+    }
+
+    /// 读取当前线程的 TEB 和栈顶。
+    pub(crate) fn layout(&self) -> (u64, u64) {
+        let thread = &self.threads[&self.current];
+        (thread.teb, thread.stack_top)
+    }
+
+    /// 枚举仍拥有 TEB 的 guest 线程，动态 DLL 的静态 TLS 需要为其分配模板。
+    pub(crate) fn active_tebs(&self) -> Vec<(u32, u64)> {
+        self.threads
+            .iter()
+            .filter_map(|(&id, thread)| {
+                (!matches!(thread.state, State::Exited(_))).then_some((id, thread.teb))
+            })
+            .collect()
+    }
+
+    /// 为新线程分配确定性线程号。
+    pub(crate) fn next_id(&self) -> u32 {
+        self.next
+    }
+
+    /// 登记已初始化的线程 CPU 上下文和 guest 句柄。
+    pub(crate) fn add(&mut self, teb: u64, stack_top: u64, body: CpuState, suspended: bool) {
+        let state = if suspended {
+            State::Suspended(body)
+        } else {
+            State::Ready(body)
+        };
+        self.threads.insert(
+            self.next,
+            Thread {
+                state,
+                handle_open: true,
+                teb,
+                stack_top,
+            },
+        );
+        self.next += 1;
+    }
+
+    /// 开始主线程的一次脚本入口。
+    pub(crate) fn start_main(&mut self) {
+        self.current = THREAD_ID;
+        self.threads.get_mut(&THREAD_ID).expect("主线程").state = State::Running;
+    }
+
+    /// 结束当前宿主入口并把主线程切回可再次调用状态。
+    pub(crate) fn idle_main(&mut self) {
+        if let Some(active) = self.threads.get_mut(&self.current) {
+            if matches!(active.state, State::Running) {
+                active.state = State::Inactive;
+            }
+        }
+        self.threads.get_mut(&THREAD_ID).expect("主线程").state = State::Inactive;
+        self.current = THREAD_ID;
+    }
+
+    /// 查询可调度的其他线程。
+    pub(crate) fn has_peers(&self) -> bool {
+        self.threads.iter().any(|(&id, thread)| {
+            id != self.current && matches!(thread.state, State::Ready(_) | State::Waiting(..))
+        })
+    }
+
+    /// 将 guest HANDLE 映射到有效的线程。
+    pub(crate) fn thread_from_handle(&self, handle: u64) -> Option<u32> {
+        let id = u32::try_from(handle.checked_sub(0x1000_0000)?).ok()?;
+        self.threads
+            .get(&id)
+            .filter(|thread| thread.handle_open)
+            .map(|_| id)
+    }
+
+    /// 构造 guest 线程的稳定 HANDLE。
+    pub(crate) fn handle(id: u32) -> u64 {
+        0x1000_0000 + u64::from(id)
+    }
+
+    /// 返回线程的退出码，在运行或等待时返回 None。
+    pub(crate) fn exit_code(&self, id: u32) -> Option<u32> {
+        match self.threads.get(&id)?.state {
+            State::Exited(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    /// 关闭句柄并保留线程的执行及等待状态。
+    pub(crate) fn close(&mut self, id: u32) {
+        self.threads.get_mut(&id).expect("已验证的句柄").handle_open = false;
+    }
+
+    /// 恢复 `CREATE_SUSPENDED` 创建的线程，返回之前的挂起计数。
+    pub(crate) fn resume_thread(&mut self, id: u32) -> u64 {
+        let thread = self.threads.get_mut(&id).expect("已验证的句柄");
+        let old = std::mem::replace(&mut thread.state, State::Inactive);
+        let result = u64::from(matches!(old, State::Suspended(_)));
+        thread.state = match old {
+            State::Suspended(context) => State::Ready(context),
+            other => other,
+        };
+        result
+    }
+
+    /// 保存当前 CPU 上下文并让出当前时间片或进入等待。
+    pub(crate) fn suspend(&mut self, cpu: &mut Machine, wait: Option<Wait>) -> Result<(), Error> {
+        let context = cpu.snapshot()?;
+        self.threads.get_mut(&self.current).expect("当前线程").state = match wait {
+            Some(wait) => State::Waiting(context, wait),
+            None => State::Ready(context),
+        };
+        self.select(cpu)
+    }
+
+    /// 标记工作线程退出并唤醒可继续执行的线程。
+    pub(crate) fn finish(&mut self, cpu: &mut Machine, code: u32) -> Result<(), Error> {
+        self.threads.get_mut(&self.current).expect("当前线程").state = State::Exited(code);
+        self.select(cpu)
+    }
+
+    /// 根据完成目标或虚拟时钟，判断当前等待是否可以结束。
+    fn wait_result(&self, wait: Wait) -> Option<u64> {
+        if wait.target.is_some_and(|id| self.exit_code(id).is_some()) {
+            Some(0)
+        } else if wait.deadline.is_some_and(|time| time <= self.clock) {
+            Some(if wait.target.is_some() {
+                WAIT_TIMEOUT
+            } else {
+                0
+            })
+        } else {
+            None
+        }
+    }
+
+    /// 以线程号循环选择下一条可运行线程，必要时将虚拟时间推进到最近计时器。
+    fn select(&mut self, cpu: &mut Machine) -> Result<(), Error> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let ready = |state: &State, scheduler: &Self| match state {
+            State::Ready(_) => true,
+            State::Waiting(_, wait) => scheduler.wait_result(*wait).is_some(),
+            _ => false,
+        };
+        let next = loop {
+            if let Some((&id, _)) = self
+                .threads
+                .range((Excluded(self.current), Unbounded))
+                .chain(self.threads.range(..=self.current))
+                .find(|(_, thread)| ready(&thread.state, self))
+            {
+                break id;
+            }
+            let timer = self
+                .threads
+                .values()
+                .filter_map(|thread| match thread.state {
+                    State::Waiting(_, wait) => wait.deadline,
+                    _ => None,
+                })
+                .min();
+            self.clock = timer.ok_or(Error::Deadlock)?;
+        };
+        let thread = self.threads.get_mut(&next).expect("选中的可运行线程");
+        let state = std::mem::replace(&mut thread.state, State::Running);
+        let (context, result) = match state {
+            State::Ready(context) => (context, None),
+            State::Waiting(context, wait) => (context, self.wait_result(wait)),
+            _ => unreachable!("只选择就绪或等待已结束的线程"),
+        };
+        self.current = next;
+        cpu.restore(&context)?;
+        if let Some(value) = result {
+            abi::return_to_caller(cpu, value)?;
+        }
+        Ok(())
+    }
+}

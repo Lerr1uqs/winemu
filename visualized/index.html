@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WinEmu 架构</title>
+<style>
+  :root { color-scheme: light; --bg: #f5f7fa; --surface: #fff; --ink: #14243a; --muted: #4f6074; --line: #d7dfe7; --accent: #004e62; --accent-bg: #e3f2f6; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 1rem/1.6 system-ui, sans-serif; }
+  main { max-width: 62rem; margin: auto; padding: clamp(1rem, 5vw, 3rem); }
+  h1 { font-size: clamp(2rem, 5vw, 3rem); line-height: 1.15; margin: 0 0 .7rem; }
+  h2 { font-size: 1.2rem; margin: .5rem 0 .8rem; }
+  p { margin: .3rem 0 .9rem; color: var(--muted); }
+  a { color: var(--accent); }
+  header { padding-bottom: 1.6rem; }
+  details { border: 1px solid var(--line); background: var(--surface); border-radius: .75rem; margin-bottom: .9rem; }
+  summary { cursor: pointer; padding: .85rem 1.2rem; font-weight: 680; }
+  summary:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+  details > section { padding: 0 1.2rem 1rem; }
+  .chain { display: grid; grid-template-columns: repeat(3, 1fr); gap: .75rem; padding: 0; list-style: none; }
+  .chain li { border: 1px solid var(--line); border-radius: .55rem; background: var(--accent-bg); padding: .7rem; min-width: 0; }
+  .chain li span { display: block; color: var(--muted); font-size: .9rem; }
+  code { font: .9em ui-monospace, monospace; overflow-wrap: anywhere; }
+  dl { display: grid; grid-template-columns: minmax(10rem, 1fr) 2fr; gap: .45rem .75rem; }
+  dt { font-weight: 650; }
+  dd { margin: 0; color: var(--muted); }
+  ol li { margin-bottom: .45rem; }
+  @media (max-width: 38rem) { .chain, dl { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>WinEmu 架构</h1>
+  <p>Windows x64 PE 从装载到执行，以及 guest 暂停后如何进入 Python。</p>
+  <a href="../design.md">设计说明</a>
+</header>
+
+<details open>
+  <summary>组件和状态归属</summary>
+  <section>
+    <ul class="chain">
+      <li><strong>Python 脚本</strong><span><code>Emulator</code>、API hook、Interceptor、注册表和文件配置</span></li>
+      <li><strong>Rust 装配层</strong><span><code>GuestRuntime</code> 持有 PE 模块、线程、内存和事件队列</span></li>
+      <li><strong>Unicorn 与 Windows 模型</strong><span>机器指令、PEB/TEB、虚拟 Win32 对象及 API 跳板</span></li>
+    </ul>
+    <dl>
+      <dt><code>Modules / LoadPlan</code></dt><dd>从导入和转发发现依赖。选择基址，写入 IAT 并收紧页权限。</dd>
+      <dt><code>Machine / Scheduler</code></dt><dd>保存每条 guest 线程的 CPU context。在时间片、等待和退出时切换。</dd>
+      <dt><code>Memory / Files / Registry</code></dt><dd>管理 guest 页、只读文件句柄和虚拟注册表。</dd>
+      <dt><code>ApiRegistry / Interceptor</code></dt><dd>分发 Win32 跳板、函数入口和返回，以及需要 Python 参与的停点。</dd>
+    </dl>
+  </section>
+</details>
+
+<details>
+  <summary>装载 EXE 和多 DLL</summary>
+  <section>
+    <ol>
+      <li>读取 PE 头、节、IAT、导出以及 TLS。加入目标目录与脚本配置的依赖目录。</li>
+      <li>递归解析引用到的 DLL 和转发导出，冻结基址，集中写入所有模块。</li>
+      <li>为 guest 线程创建 TLS 副本。执行依赖 DLL 的 TLS 回调和 <code>DllMain</code>。</li>
+      <li>进入 EXE 的入口。遇到 <code>LoadLibraryW</code> 时继续在同一线程装载并初始化。</li>
+    </ol>
+  </section>
+</details>
+
+<details>
+  <summary>在 hook 里调用 malloc</summary>
+  <section>
+    <ol>
+      <li>外层代码命中 API 跳板或 Interceptor，Unicorn 停止。Rust 将停点交给 Python。</li>
+      <li><code>ctx.call</code> 保存当前 CPU context、暂停类型和断点标记。在当前 guest 栈以下构造嵌套调用。</li>
+      <li>被调函数可以继续访问虚拟 Win32 API、触发另一个脚本 hook 或让出时间片。</li>
+      <li>返回跳板取出 RAX 并恢复原 CPU context。Python 得到分配指针，可写入外层 guest 持续使用的地址。</li>
+    </ol>
+  </section>
+</details>
+
+<details>
+  <summary>观测和测试</summary>
+  <section>
+    <dl>
+      <dt>断点</dt><dd>在指令执行前停下，脚本可读寄存器和 guest 内存。</dd>
+      <dt>Interceptor</dt><dd>执行有整数和指针参数的原生函数，观察或替换返回值。</dd>
+      <dt>Trace</dt><dd>按地址范围收集实际执行的指令地址、长度和线程号。</dd>
+      <dt>Event</dt><dd>收集模块装载、API、断点、线程、标准输出和退出码。</dd>
+      <dt>验收</dt><dd>现场构建多 DLL 的 Windows PE 样本，并支持对真实 Windows ntdll.dll 运行可选用例。</dd>
+    </dl>
+  </section>
+</details>
+</main>
+</body>
+</html>

@@ -1,0 +1,50 @@
+"""用 Clang 和 LLD 从 C 源码构建 Windows x64 验收 PE，无需 Windows SDK。"""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "fixtures"
+
+
+def build(output: Path) -> None:
+    """编译 DLL、导入库与 EXE，产物集中在指定目录。"""
+    output = output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    clang = os.environ.get("WINEMU_CLANG", "clang")
+    link = os.environ.get("WINEMU_LLD_LINK", "lld-link")
+    dlltool = os.environ.get("WINEMU_DLLTOOL", "llvm-dlltool")
+
+    def run(*args: str) -> None:
+        """以构建目录作为工作目录运行一个 LLVM 工具。"""
+        subprocess.run(args, cwd=output, check=True)
+
+    for name in ("kernel32", "advapi32", "shim", "ntdll"):
+        run(dlltool, "-m", "i386:x86-64", "-d", str(FIXTURES / f"{name}.def"), "-l", f"{name}.lib")
+
+    for name in ("leaf", "bridge", "dynamic", "tls_fixture", "main", "native_system"):
+        run(
+            clang, "--target=x86_64-pc-windows-msvc", "-O2", "-ffreestanding",
+            "-fno-stack-protector", "-c", str(FIXTURES / f"{name}.c"), "-o", f"{name}.obj",
+        )
+
+    run(link, "/nologo", "/nodefaultlib", "/dll", "/entry:DllMain", "/base:0x180000000",
+        f"/def:{FIXTURES / 'leaf.def'}", "/out:leaf.dll", "leaf.obj")
+    run(link, "/nologo", "/nodefaultlib", "/dll", "/entry:DllMain", "/base:0x180000000",
+        f"/def:{FIXTURES / 'bridge.def'}", "/out:bridge.dll", "bridge.obj", "leaf.lib", "kernel32.lib")
+    run(link, "/nologo", "/nodefaultlib", "/dll", "/entry:DllMain", "/base:0x190000000",
+        "/out:dynamic.dll", "dynamic.obj")
+    run(link, "/nologo", "/nodefaultlib", "/dll", "/entry:DllMain", "/base:0x1a0000000",
+        "/include:_tls_used", "/out:tls_fixture.dll", "tls_fixture.obj")
+    run(link, "/nologo", "/nodefaultlib", "/subsystem:console", "/entry:entry",
+        "/out:main.exe", "main.obj", "bridge.lib", "tls_fixture.lib", "kernel32.lib", "advapi32.lib", "shim.lib")
+    run(link, "/nologo", "/nodefaultlib", "/subsystem:console", "/entry:entry",
+        "/out:native_system.exe", "native_system.obj", "ntdll.lib")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=ROOT / "build" / "fixtures")
+    build(parser.parse_args().output)

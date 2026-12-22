@@ -1,0 +1,211 @@
+//! Windows x64 单进程、单线程的 guest 环境及内置 API 声明。
+
+pub mod apiset;
+pub mod files;
+pub mod registry;
+
+use zerocopy::{
+    Immutable, IntoBytes,
+    byteorder::little_endian::{U32, U64},
+};
+
+pub const PROCESS_ID: u32 = 4242;
+pub const THREAD_ID: u32 = 4243;
+pub const PEB_ADDRESS: u64 = 0x7000_0000_0000;
+pub const TEB_ADDRESS: u64 = PEB_ADDRESS + 0x1000;
+
+/// TEB 的当前线程前缀，保留真实 Windows x64 字段偏移。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct Teb {
+    exception_list: U64,
+    stack_base: U64,
+    stack_limit: U64,
+    reserved: [u8; 0x18],
+    self_pointer: U64,
+    environment_pointer: U64,
+    process_id: U64,
+    thread_id: U64,
+    active_rpc_handle: U64,
+    tls_pointer: U64,
+    peb: U64,
+    last_error: U32,
+}
+
+/// PEB 前缀，供典型的 `GS:[0x60]` 和 `ImageBaseAddress` 读取。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct Peb {
+    process_flags: [u8; 8],
+    mutant: U64,
+    image_base: U64,
+}
+
+/// 构造 Windows x64 TEB 的线程地址和身份。
+#[derive(Clone, Copy)]
+pub struct ThreadArgs {
+    pub teb: u64,
+    pub id: u32,
+    pub stack_base: u64,
+    pub stack_limit: u64,
+}
+
+/// 装配层实现此窄接口，将进程结构写到 guest 页。
+pub trait ProcessMemory {
+    type Error;
+
+    /// 写入 Windows 进程结构或字段。
+    fn write_process(&mut self, address: u64, bytes: &[u8]) -> Result<(), Self::Error>;
+}
+
+/// Windows guest 进程的初始内存布局。
+pub struct Process;
+
+impl Process {
+    pub const TLS_POINTER_OFFSET: u64 = core::mem::offset_of!(Teb, tls_pointer) as u64;
+    pub const IMAGE_BASE: u64 = PEB_ADDRESS + core::mem::offset_of!(Peb, image_base) as u64;
+    /// 读取任意 guest 线程的 `LastErrorValue` 槽地址。
+    #[must_use]
+    pub fn last_error(teb: u64) -> u64 {
+        teb + core::mem::offset_of!(Teb, last_error) as u64
+    }
+
+    /// 初始化 PEB、TEB 的前缀及当前线程的堆栈边界。
+    pub fn install<M: ProcessMemory>(memory: &mut M) -> Result<(), M::Error> {
+        let peb = Peb {
+            process_flags: [0; 8],
+            mutant: U64::ZERO,
+            image_base: U64::ZERO,
+        };
+        memory.write_process(PEB_ADDRESS, peb.as_bytes())
+    }
+
+    /// 初始化指定线程的 TEB。
+    pub fn install_thread<M: ProcessMemory>(
+        memory: &mut M,
+        args: ThreadArgs,
+    ) -> Result<(), M::Error> {
+        let teb = Teb {
+            exception_list: u64::MAX.into(),
+            stack_base: args.stack_base.into(),
+            stack_limit: args.stack_limit.into(),
+            reserved: [0; 0x18],
+            self_pointer: args.teb.into(),
+            environment_pointer: U64::ZERO,
+            process_id: u64::from(PROCESS_ID).into(),
+            thread_id: u64::from(args.id).into(),
+            active_rpc_handle: U64::ZERO,
+            tls_pointer: U64::ZERO,
+            peb: PEB_ADDRESS.into(),
+            last_error: U32::ZERO,
+        };
+        memory.write_process(args.teb, teb.as_bytes())
+    }
+}
+
+/// Win32 内置 API 的路由及语义标识。
+#[derive(Clone, Copy, Debug)]
+pub enum Builtin {
+    ProcessId,
+    ThreadId,
+    LastError,
+    SetLastError,
+    ModuleHandleAnsi,
+    ModuleHandleWide,
+    ProcAddress,
+    ExitProcess,
+    ExitThread,
+    CreateThread,
+    ResumeThread,
+    WaitForSingleObject,
+    GetExitCodeThread,
+    CloseHandle,
+    Sleep,
+    TickCount,
+    LoadLibraryAnsi,
+    LoadLibraryWide,
+    EnvironmentVariableAnsi,
+    EnvironmentVariableWide,
+    SetEnvironmentVariableAnsi,
+    SetEnvironmentVariableWide,
+    CommandLineAnsi,
+    CommandLineWide,
+    VirtualAlloc,
+    VirtualFree,
+    VirtualProtect,
+    RegistryOpen(bool),
+    RegistryCreate(bool),
+    RegistryQuery(bool),
+    RegistrySet(bool),
+    RegistryClose,
+    FileOpen(bool),
+    FileRead,
+    FileSize,
+    FileSeek,
+    StdHandle,
+    FileWrite,
+    ProcessHeap,
+    HeapAlloc,
+    HeapFree,
+    Malloc,
+    Calloc,
+    Free,
+}
+
+impl Builtin {
+    pub const CRT_EXPORTS: &'static [(&'static str, Self)] = &[
+        ("malloc", Self::Malloc),
+        ("calloc", Self::Calloc),
+        ("free", Self::Free),
+    ];
+    pub const REGISTRY_EXPORTS: &'static [(&'static str, Self)] = &[
+        ("RegOpenKeyExA", Self::RegistryOpen(false)),
+        ("RegOpenKeyExW", Self::RegistryOpen(true)),
+        ("RegCreateKeyExA", Self::RegistryCreate(false)),
+        ("RegCreateKeyExW", Self::RegistryCreate(true)),
+        ("RegQueryValueExA", Self::RegistryQuery(false)),
+        ("RegQueryValueExW", Self::RegistryQuery(true)),
+        ("RegSetValueExA", Self::RegistrySet(false)),
+        ("RegSetValueExW", Self::RegistrySet(true)),
+        ("RegCloseKey", Self::RegistryClose),
+    ];
+    pub const EXPORTS: &'static [(&'static str, Self)] = &[
+        ("GetCurrentProcessId", Self::ProcessId),
+        ("GetCurrentThreadId", Self::ThreadId),
+        ("GetLastError", Self::LastError),
+        ("SetLastError", Self::SetLastError),
+        ("GetModuleHandleA", Self::ModuleHandleAnsi),
+        ("GetModuleHandleW", Self::ModuleHandleWide),
+        ("GetProcAddress", Self::ProcAddress),
+        ("ExitProcess", Self::ExitProcess),
+        ("ExitThread", Self::ExitThread),
+        ("CreateThread", Self::CreateThread),
+        ("ResumeThread", Self::ResumeThread),
+        ("WaitForSingleObject", Self::WaitForSingleObject),
+        ("GetExitCodeThread", Self::GetExitCodeThread),
+        ("CloseHandle", Self::CloseHandle),
+        ("Sleep", Self::Sleep),
+        ("GetTickCount64", Self::TickCount),
+        ("LoadLibraryA", Self::LoadLibraryAnsi),
+        ("LoadLibraryW", Self::LoadLibraryWide),
+        ("GetEnvironmentVariableA", Self::EnvironmentVariableAnsi),
+        ("GetEnvironmentVariableW", Self::EnvironmentVariableWide),
+        ("SetEnvironmentVariableA", Self::SetEnvironmentVariableAnsi),
+        ("SetEnvironmentVariableW", Self::SetEnvironmentVariableWide),
+        ("GetCommandLineA", Self::CommandLineAnsi),
+        ("GetCommandLineW", Self::CommandLineWide),
+        ("VirtualAlloc", Self::VirtualAlloc),
+        ("VirtualFree", Self::VirtualFree),
+        ("VirtualProtect", Self::VirtualProtect),
+        ("CreateFileA", Self::FileOpen(false)),
+        ("CreateFileW", Self::FileOpen(true)),
+        ("ReadFile", Self::FileRead),
+        ("GetFileSizeEx", Self::FileSize),
+        ("SetFilePointerEx", Self::FileSeek),
+        ("GetStdHandle", Self::StdHandle),
+        ("WriteFile", Self::FileWrite),
+        ("GetProcessHeap", Self::ProcessHeap),
+        ("HeapAlloc", Self::HeapAlloc),
+        ("HeapFree", Self::HeapFree),
+    ];
+}

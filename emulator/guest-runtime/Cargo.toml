@@ -1,0 +1,14 @@
+[package]
+name = "winemu-guest-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+winemu-pe.workspace = true
+winemu-backend-unicorn.workspace = true
+winemu-windows.workspace = true
+thiserror.workspace = true

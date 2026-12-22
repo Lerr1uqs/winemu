@@ -1,0 +1,872 @@
+//! Win32 API 注册表及其与 guest ABI 的装配。
+
+use std::collections::BTreeMap;
+
+use winemu_backend_unicorn::Prot;
+use winemu_pe::{PAGE_SIZE, Symbol};
+use winemu_windows::{
+    Builtin, PROCESS_ID, Process, TEB_ADDRESS, THREAD_ID, ThreadArgs, registry::Value,
+};
+
+use crate::{
+    Error, GuestEvent, GuestRuntime, Protection, RETURN_ADDRESS, RegistryValue, STACK_BASE,
+    STACK_SIZE, TRAP_BASE, TRAP_SIZE, abi,
+    loader::{find_dll, is_contract, module_name, read_pe},
+    scheduler::{Scheduler, WAIT_TIMEOUT, Wait},
+};
+
+#[derive(Clone, Debug)]
+pub(crate) enum Route {
+    Builtin(Builtin),
+    Script(u64),
+}
+
+#[derive(Default)]
+struct Library {
+    handle: u64,
+    symbols: BTreeMap<Symbol, u64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ApiTarget {
+    pub(crate) library: String,
+    pub(crate) symbol: Symbol,
+    pub(crate) route: Route,
+}
+
+pub(crate) enum Effect {
+    Return(u64),
+    Continue,
+    ExitProcess(u32),
+    ExitThread(u32),
+}
+
+#[derive(Default)]
+pub(crate) struct ApiRegistry {
+    libraries: BTreeMap<String, Library>,
+    routes: BTreeMap<u64, ApiTarget>,
+    contracts: BTreeMap<String, String>,
+}
+
+impl ApiRegistry {
+    /// 为内置 Windows API 分配稳定的跳板地址。
+    pub(crate) fn new() -> Result<Self, Error> {
+        let mut registry = Self::default();
+        for library in ["kernel32.dll", "kernelbase.dll"] {
+            for &(name, builtin) in Builtin::EXPORTS {
+                registry.register(library, Symbol::Name(name.into()), Route::Builtin(builtin))?;
+            }
+        }
+        for library in ["advapi32.dll", "kernelbase.dll"] {
+            for &(name, builtin) in Builtin::REGISTRY_EXPORTS {
+                registry.register(library, Symbol::Name(name.into()), Route::Builtin(builtin))?;
+            }
+        }
+        for library in ["ucrtbase.dll", "msvcrt.dll"] {
+            for &(name, builtin) in Builtin::CRT_EXPORTS {
+                registry.register(library, Symbol::Name(name.into()), Route::Builtin(builtin))?;
+            }
+        }
+        Ok(registry)
+    }
+
+    /// 添加或覆盖一项 API 实现，已有跳板地址保持稳定。
+    pub(crate) fn register(
+        &mut self,
+        library: &str,
+        symbol: Symbol,
+        route: Route,
+    ) -> Result<(), Error> {
+        let library = module_name(library);
+        if library.is_empty()
+            || matches!(&symbol, Symbol::Name(name) if name.is_empty() || name.contains('\0'))
+            || symbol == Symbol::Ordinal(0)
+        {
+            return Err(Error::Input("API 模块名或符号无效"));
+        }
+        let handle = TRAP_BASE + TRAP_SIZE + self.libraries.len() as u64 * PAGE_SIZE;
+        let table = self
+            .libraries
+            .entry(library.clone())
+            .or_insert_with(|| Library {
+                handle,
+                symbols: BTreeMap::new(),
+            });
+        let address = if let Some(&current) = table.symbols.get(&symbol) {
+            current
+        } else {
+            let address = TRAP_BASE + 4 + self.routes.len() as u64;
+            if address >= TRAP_BASE + TRAP_SIZE {
+                return Err(Error::AddressSpace);
+            }
+            table.symbols.insert(symbol.clone(), address);
+            address
+        };
+        self.routes.insert(
+            address,
+            ApiTarget {
+                library,
+                symbol,
+                route,
+            },
+        );
+        Ok(())
+    }
+
+    /// 以配置顺序合并 API-set 系统路由。
+    pub(crate) fn set_contracts(&mut self, entries: BTreeMap<String, String>) {
+        for (contract, host) in entries {
+            self.contracts.entry(contract).or_insert(host);
+        }
+    }
+
+    /// 显式覆盖一个 API-set 合约。
+    pub(crate) fn set_contract(&mut self, contract: &str, host: &str) -> Result<(), Error> {
+        let contract = module_name(contract);
+        let host = module_name(host);
+        if !is_contract(&contract) || host.is_empty() || is_contract(&host) {
+            return Err(Error::Input("API-set 合约名或宿主 DLL 无效"));
+        }
+        self.contracts.insert(contract, host);
+        Ok(())
+    }
+
+    /// 查找合约的宿主 DLL。
+    pub(crate) fn contract(&self, name: &str) -> Option<&str> {
+        self.contracts.get(name).map(String::as_str)
+    }
+
+    /// 查找 DLL 的脚本或内置实现的跳板地址。
+    pub(crate) fn address(&self, library: &str, symbol: &Symbol) -> Option<u64> {
+        self.libraries.get(library)?.symbols.get(symbol).copied()
+    }
+
+    /// 查找跳板入口的路由。
+    pub(crate) fn route(&self, address: u64) -> Option<ApiTarget> {
+        self.routes.get(&address).cloned()
+    }
+
+    /// 查询由 Rust 或 Python 提供的虚拟 DLL 句柄。
+    pub(crate) fn handle(&self, name: &str) -> Option<u64> {
+        Some(self.libraries.get(name)?.handle)
+    }
+
+    /// 从虚拟 DLL 句柄还原名字。
+    pub(crate) fn by_handle(&self, handle: u64) -> Option<&str> {
+        self.libraries
+            .iter()
+            .find(|(_, library)| library.handle == handle)
+            .map(|(name, _)| name.as_str())
+    }
+}
+
+impl GuestRuntime {
+    /// 读取 Win32 TEB 中的线程错误码。
+    pub fn last_error(&self) -> Result<u32, Error> {
+        let mut bytes = [0; 4];
+        self.cpu
+            .read(Process::last_error(self.scheduler.layout().0), &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    /// 将线程错误码直接写到 guest TEB，让 API 与 GS 访问观察同一份状态。
+    pub fn set_last_error(&mut self, value: u32) -> Result<(), Error> {
+        Ok(self.cpu.write(
+            Process::last_error(self.scheduler.layout().0),
+            &value.to_le_bytes(),
+        )?)
+    }
+
+    /// 读取以 NUL 结束的 Windows 模块名或导出名。
+    pub(crate) fn string(&self, address: u64, wide: bool) -> Result<String, Error> {
+        let mut units = Vec::new();
+        let width = if wide { 2_usize } else { 1 };
+        for index in 0..32_768 {
+            let mut bytes = [0; 2];
+            self.cpu
+                .read(address + index * width as u64, &mut bytes[..width])?;
+            let value = u16::from_le_bytes(bytes);
+            if value == 0 {
+                // ANSI 采用可配置脚本常用的 UTF-8，W 版本保留 Windows UTF-16。
+                return if wide {
+                    String::from_utf16(&units)
+                        .map_err(|_| Error::Input("guest 字符串不是有效 UTF-16"))
+                } else {
+                    let bytes = units
+                        .into_iter()
+                        .map(|unit| unit.to_le_bytes()[0])
+                        .collect();
+                    String::from_utf8(bytes).map_err(|_| Error::Input("guest 字符串不是有效 UTF-8"))
+                };
+            }
+            units.push(value);
+        }
+        Err(Error::Input("guest 字符串超过 32767 字符"))
+    }
+
+    /// 配置 guest 环境变量，使用 Windows 的大小写无关名称。
+    pub fn set_environment(&mut self, key: &str, value: Option<&str>) -> Result<(), Error> {
+        if key.is_empty()
+            || key.contains(['=', '\0'])
+            || value.is_some_and(|value| value.contains('\0'))
+        {
+            return Err(Error::Input("Windows 环境变量名或值无效"));
+        }
+        let name = key.to_uppercase();
+        match value {
+            Some(value) => {
+                self.environment.insert(name, value.into());
+            }
+            None => {
+                self.environment.remove(&name);
+            }
+        }
+        Ok(())
+    }
+
+    /// 设置 GetCommandLineA/W 返回的命令行。
+    pub fn set_command_line(&mut self, command: &str) -> Result<(), Error> {
+        self.require_idle()?;
+        if command.contains('\0') {
+            return Err(Error::Input("Windows 命令行不能含 NUL"));
+        }
+        self.store_command_line(command)?;
+        self.command_line_set = true;
+        Ok(())
+    }
+
+    /// 将 ANSI 和 UTF-16 命令行投影成稳定的 guest 指针。
+    pub(crate) fn store_command_line(&mut self, command: &str) -> Result<(), Error> {
+        for wide in [false, true] {
+            let bytes = text_bytes(command, wide);
+            let pointer = self.allocate(bytes.len() as u64, Protection::ReadWrite)?;
+            self.write(pointer, &bytes)?;
+            self.protect(pointer, bytes.len() as u64, Protection::Read)?;
+            self.command_line[usize::from(wide)] = pointer;
+        }
+        Ok(())
+    }
+
+    /// 设置文件 API 的虚拟当前目录。
+    pub fn set_directory(&mut self, path: &str) -> Result<(), Error> {
+        if !self.files.directory(path) {
+            return Err(Error::Input("无效的 Windows guest 目录"));
+        }
+        Ok(())
+    }
+
+    /// 挂载只读 guest 文件，文件内容由调用方提供。
+    pub fn mount_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
+        if !self.files.mount(path, bytes) {
+            return Err(Error::Input("无效的 Windows guest 文件路径"));
+        }
+        Ok(())
+    }
+
+    /// 从脚本预置虚拟注册表值。
+    pub fn seed_registry(
+        &mut self,
+        hive: u32,
+        path: &str,
+        name: &str,
+        value: RegistryValue,
+    ) -> Result<(), Error> {
+        self.registry
+            .seed(hive, path, name, value)
+            .map_err(|_| Error::Input("无效的注册表根键"))
+    }
+
+    /// 获取 Win32 API 参数。
+    fn win_arg(&self, index: usize) -> Result<u64, Error> {
+        abi::argument(&self.cpu, index)
+    }
+
+    /// 执行内置 Win32 API 并将返回控制权交给公共调度器。
+    #[allow(clippy::too_many_lines, reason = "Win32 内置 API 的唯一类型化路由")]
+    pub(crate) fn builtin(&mut self, api: Builtin) -> Result<Effect, Error> {
+        let result = match api {
+            Builtin::ProcessId => u64::from(PROCESS_ID),
+            Builtin::ThreadId => u64::from(self.scheduler.current),
+            Builtin::LastError => u64::from(self.last_error()?),
+            Builtin::SetLastError => {
+                self.set_last_error(dword(self.win_arg(0)?))?;
+                0
+            }
+            Builtin::ModuleHandleAnsi | Builtin::ModuleHandleWide => {
+                let pointer = self.win_arg(0)?;
+                let handle = if pointer == 0 {
+                    self.modules.main
+                } else {
+                    let name = module_name(
+                        &self.string(pointer, matches!(api, Builtin::ModuleHandleWide))?,
+                    );
+                    self.module_handle(&name)
+                };
+                if handle.is_none() {
+                    self.set_last_error(126)?;
+                }
+                handle.unwrap_or(0)
+            }
+            Builtin::ProcAddress => {
+                let handle = self.win_arg(0)?;
+                let pointer = self.win_arg(1)?;
+                let symbol = match u16::try_from(pointer) {
+                    Ok(ordinal) => Symbol::Ordinal(ordinal),
+                    Err(_) => Symbol::Name(self.string(pointer, false)?),
+                };
+                let name = self
+                    .modules
+                    .by_base(handle)
+                    .map(|module| module.name.as_str())
+                    .or_else(|| self.apis.by_handle(handle));
+                match name.map(|name| self.modules.resolve(&self.apis, name, &symbol)) {
+                    Some(Ok(address)) => address,
+                    Some(Err(Error::MissingSymbol { .. })) | None => {
+                        self.set_last_error(127)?;
+                        0
+                    }
+                    Some(Err(error)) => return Err(error),
+                }
+            }
+            Builtin::LoadLibraryAnsi | Builtin::LoadLibraryWide => {
+                let name = module_name(
+                    &self.string(self.win_arg(0)?, matches!(api, Builtin::LoadLibraryWide))?,
+                );
+                return self.dll_from_guest(&name);
+            }
+            Builtin::ExitProcess => return Ok(Effect::ExitProcess(dword(self.win_arg(0)?))),
+            Builtin::ExitThread => return Ok(Effect::ExitThread(dword(self.win_arg(0)?))),
+            Builtin::CreateThread => self.create_thread()?,
+            Builtin::ResumeThread
+            | Builtin::GetExitCodeThread
+            | Builtin::CloseHandle
+            | Builtin::WaitForSingleObject => {
+                return self.thread_handle(api);
+            }
+            Builtin::Sleep => {
+                let delay = dword(self.win_arg(0)?);
+                if delay == 0 {
+                    abi::return_to_caller(&mut self.cpu, 0)?;
+                    self.suspend(None)?;
+                } else {
+                    self.suspend(Some(Wait {
+                        target: None,
+                        deadline: (delay != u32::MAX)
+                            .then(|| self.scheduler.clock + u64::from(delay)),
+                    }))?;
+                }
+                return Ok(Effect::Continue);
+            }
+            Builtin::TickCount => self.scheduler.clock,
+            Builtin::EnvironmentVariableAnsi => self.getenv(false)?,
+            Builtin::EnvironmentVariableWide => self.getenv(true)?,
+            Builtin::SetEnvironmentVariableAnsi => self.setenv(false)?,
+            Builtin::SetEnvironmentVariableWide => self.setenv(true)?,
+            Builtin::CommandLineAnsi => self.command_line[0],
+            Builtin::CommandLineWide => self.command_line[1],
+            Builtin::VirtualAlloc | Builtin::VirtualFree | Builtin::VirtualProtect => {
+                self.virtual_memory(api)?
+            }
+            Builtin::RegistryOpen(wide) => u64::from(self.registry_open(wide, false)?),
+            Builtin::RegistryCreate(wide) => u64::from(self.registry_open(wide, true)?),
+            Builtin::RegistryQuery(wide) => u64::from(self.registry_query(wide)?),
+            Builtin::RegistrySet(wide) => u64::from(self.registry_set(wide)?),
+            Builtin::FileOpen(wide) => self.file_open(wide)?,
+            Builtin::FileRead
+            | Builtin::FileSize
+            | Builtin::FileSeek
+            | Builtin::StdHandle
+            | Builtin::FileWrite => self.file_api(api)?,
+            Builtin::ProcessHeap => 0x4000_0001,
+            Builtin::HeapAlloc
+            | Builtin::HeapFree
+            | Builtin::Malloc
+            | Builtin::Calloc
+            | Builtin::Free => self.heap_api(api)?,
+            Builtin::RegistryClose => {
+                u64::from(self.registry.close(self.win_arg(0)?).err().unwrap_or(0))
+            }
+        };
+        Ok(Effect::Return(result))
+    }
+
+    /// 查找已加载的真实模块和虚拟模块。
+    fn module_handle(&self, name: &str) -> Option<u64> {
+        let host = self.apis.contract(name).unwrap_or(name);
+        self.modules.handle(host).or_else(|| self.apis.handle(host))
+    }
+
+    /// 在当前 Windows 调用上下文内装载 DLL 并执行其初始化。
+    fn dll_from_guest(&mut self, name: &str) -> Result<Effect, Error> {
+        let host = self.apis.contract(name).unwrap_or(name).to_owned();
+        if let Some(handle) = self.module_handle(&host) {
+            return Ok(Effect::Return(handle));
+        }
+        let mut dirs = self.dirs.clone();
+        if let Some(parent) = self
+            .modules
+            .main
+            .and_then(|base| self.modules.by_base(base))
+            .and_then(|module| module.path.as_deref())
+            .and_then(std::path::Path::parent)
+        {
+            dirs.insert(0, parent.to_owned());
+        }
+        let Some(path) = find_dll(&dirs, &host)? else {
+            self.set_last_error(126)?;
+            return Ok(Effect::Return(0));
+        };
+        let bytes = read_pe(&path)?;
+        let (module, pending) = self.load_image(&host, Some(path), &bytes)?;
+        abi::return_to_caller(&mut self.cpu, module.base)?;
+        self.begin_attach(&pending)?;
+        Ok(Effect::Continue)
+    }
+
+    /// 建立 worker 栈、TEB 和局部上下文。父线程在同一个 API 停点恢复。
+    fn create_thread(&mut self) -> Result<u64, Error> {
+        let stack_size = self.win_arg(1)?;
+        let entry = self.win_arg(2)?;
+        let parameter = self.win_arg(3)?;
+        let flags = dword(self.win_arg(4)?);
+        let out = self.win_arg(5)?;
+        let id = self.scheduler.next_id();
+        if flags & !0x1_0004 != 0 || stack_size > STACK_SIZE || entry == 0 || id - THREAD_ID >= 1024
+        {
+            self.set_last_error(87)?;
+            return Ok(0);
+        }
+        let index = u64::from(id - THREAD_ID);
+        let teb = TEB_ADDRESS + index * PAGE_SIZE;
+        let stack_base = STACK_BASE + index * STACK_SIZE * 2;
+        let stack_top = stack_base + STACK_SIZE;
+        self.cpu.map(teb, PAGE_SIZE, Prot::READ | Prot::WRITE)?;
+        self.cpu
+            .map(stack_base, STACK_SIZE, Prot::READ | Prot::WRITE)?;
+        Process::install_thread(
+            self,
+            ThreadArgs {
+                teb,
+                id,
+                stack_base: stack_top,
+                stack_limit: stack_base,
+            },
+        )?;
+        self.install_thread_tls(id, teb)?;
+        let parent = self.cpu.snapshot()?;
+        self.cpu.fresh(teb)?;
+        abi::frame(
+            &mut self.cpu,
+            abi::FrameArgs {
+                address: entry,
+                args: &[parameter],
+                top: stack_top,
+                limit: stack_base,
+                return_address: RETURN_ADDRESS,
+            },
+        )?;
+        let child = self.cpu.snapshot()?;
+        self.cpu.restore(&parent)?;
+        self.scheduler.add(teb, stack_top, child, flags & 4 != 0);
+        self.thread_start.insert(id);
+        self.record(GuestEvent::ThreadCreated(id));
+        if out != 0 {
+            self.cpu.write(out, &id.to_le_bytes())?;
+        }
+        Ok(Scheduler::handle(id))
+    }
+
+    /// 执行句柄相关的线程操作，等待时保存 API 入口上下文。
+    fn thread_handle(&mut self, api: Builtin) -> Result<Effect, Error> {
+        let handle = self.win_arg(0)?;
+        if matches!(api, Builtin::CloseHandle) && self.files.close(handle) {
+            return Ok(Effect::Return(1));
+        }
+        let Some(id) = self.scheduler.thread_from_handle(handle) else {
+            self.set_last_error(6)?;
+            return Ok(Effect::Return(match api {
+                Builtin::WaitForSingleObject | Builtin::ResumeThread => u64::from(u32::MAX),
+                _ => 0,
+            }));
+        };
+        let value = match api {
+            Builtin::ResumeThread => self.scheduler.resume_thread(id),
+            Builtin::CloseHandle => {
+                self.scheduler.close(id);
+                1
+            }
+            Builtin::GetExitCodeThread => {
+                let out = self.win_arg(1)?;
+                self.cpu.write(
+                    out,
+                    &self.scheduler.exit_code(id).unwrap_or(259).to_le_bytes(),
+                )?;
+                1
+            }
+            Builtin::WaitForSingleObject => {
+                let timeout = dword(self.win_arg(1)?);
+                if self.scheduler.exit_code(id).is_some() {
+                    0
+                } else if timeout == 0 {
+                    WAIT_TIMEOUT
+                } else {
+                    self.suspend(Some(Wait {
+                        target: Some(id),
+                        deadline: (timeout != u32::MAX)
+                            .then(|| self.scheduler.clock + u64::from(timeout)),
+                    }))?;
+                    return Ok(Effect::Continue);
+                }
+            }
+            _ => unreachable!("只在句柄 API 路由下调用"),
+        };
+        Ok(Effect::Return(value))
+    }
+
+    /// CreateFileA/W 打开显式挂载的只读文件。
+    fn file_open(&mut self, wide: bool) -> Result<u64, Error> {
+        let name = self.string(self.win_arg(0)?, wide)?;
+        let access = dword(self.win_arg(1)?);
+        let disposition = dword(self.win_arg(4)?);
+        let flags = dword(self.win_arg(5)?);
+        if access & 0x4000_0000 != 0 || disposition != 3 || flags & 0x4000_0000 != 0 {
+            self.set_last_error(5)?;
+            return Ok(u64::MAX);
+        }
+        if let Some(handle) = self.files.open(&name) {
+            Ok(handle)
+        } else {
+            self.set_last_error(2)?;
+            Ok(u64::MAX)
+        }
+    }
+
+    /// 同步文件 API 与虚拟标准输出共享同一套 Win32 参数投影。
+    fn file_api(&mut self, api: Builtin) -> Result<u64, Error> {
+        let handle = self.win_arg(0)?;
+        match api {
+            Builtin::StdHandle => {
+                let stream = match dword(handle) {
+                    0xffff_fff5 => 1,
+                    0xffff_fff4 => 2,
+                    0xffff_fff6 => return Ok(0),
+                    _ => {
+                        self.set_last_error(87)?;
+                        return Ok(u64::MAX);
+                    }
+                };
+                return Ok(0x3000_0000 + stream);
+            }
+            Builtin::FileRead => {
+                let output = self.win_arg(1)?;
+                let count = dword(self.win_arg(2)?);
+                let transferred = self.win_arg(3)?;
+                if transferred == 0 || self.win_arg(4)? != 0 {
+                    self.set_last_error(87)?;
+                    return Ok(0);
+                }
+                if let Some(bytes) = self.files.read(handle, count) {
+                    if !bytes.is_empty() {
+                        self.cpu.write(output, bytes)?;
+                    }
+                    self.cpu.write(
+                        transferred,
+                        &u32::try_from(bytes.len())
+                            .expect("DWORD 缓冲长度")
+                            .to_le_bytes(),
+                    )?;
+                    return Ok(1);
+                }
+            }
+            Builtin::FileSize => {
+                if let Some(size) = self.files.size(handle) {
+                    self.cpu.write(self.win_arg(1)?, &size.to_le_bytes())?;
+                    return Ok(1);
+                }
+            }
+            Builtin::FileSeek => {
+                let offset = i64::from_le_bytes(self.win_arg(1)?.to_le_bytes());
+                let out = self.win_arg(2)?;
+                match self.files.seek(handle, offset, dword(self.win_arg(3)?)) {
+                    Ok(position) => {
+                        if out != 0 {
+                            self.cpu.write(out, &position.to_le_bytes())?;
+                        }
+                        return Ok(1);
+                    }
+                    Err(code) => {
+                        self.set_last_error(code)?;
+                        return Ok(0);
+                    }
+                }
+            }
+            Builtin::FileWrite if (0x3000_0001..=0x3000_0002).contains(&handle) => {
+                let count = dword(self.win_arg(2)?);
+                let transferred = self.win_arg(3)?;
+                if count > 1024 * 1024 || transferred == 0 || self.win_arg(4)? != 0 {
+                    self.set_last_error(87)?;
+                    return Ok(0);
+                }
+                let mut data = vec![0; count as usize];
+                if count != 0 {
+                    self.cpu.read(self.win_arg(1)?, &mut data)?;
+                }
+                self.cpu.write(transferred, &count.to_le_bytes())?;
+                self.record(GuestEvent::Output {
+                    stream: dword(handle - 0x3000_0000),
+                    data,
+                });
+                return Ok(1);
+            }
+            Builtin::FileWrite => {}
+            _ => unreachable!("只派发本组合中的文件 API"),
+        }
+        self.set_last_error(6)?;
+        Ok(0)
+    }
+
+    /// CRT 和 Win32 堆使用同一个 guest 内存管理器。
+    fn heap_api(&mut self, api: Builtin) -> Result<u64, Error> {
+        match api {
+            Builtin::Free | Builtin::HeapFree => {
+                if matches!(api, Builtin::HeapFree) && self.win_arg(0)? != 0x4000_0001 {
+                    self.set_last_error(6)?;
+                    return Ok(0);
+                }
+                let address = self.win_arg(if matches!(api, Builtin::Free) { 0 } else { 2 })?;
+                if address != 0 {
+                    self.release(address)?;
+                }
+                Ok(1)
+            }
+            _ => {
+                let size = match api {
+                    Builtin::Malloc => self.win_arg(0)?,
+                    Builtin::Calloc => self.win_arg(0)?.saturating_mul(self.win_arg(1)?),
+                    Builtin::HeapAlloc if self.win_arg(0)? == 0x4000_0001 => self.win_arg(2)?,
+                    _ => {
+                        self.set_last_error(6)?;
+                        return Ok(0);
+                    }
+                };
+                match self.allocate(size.max(1), Protection::ReadWrite) {
+                    Err(Error::MemoryRequest) => Ok(0),
+                    other => other,
+                }
+            }
+        }
+    }
+
+    /// GetEnvironmentVariableA/W 使用字符数作为缓冲区长度。
+    fn getenv(&mut self, wide: bool) -> Result<u64, Error> {
+        let key = self.string(self.win_arg(0)?, wide)?.to_uppercase();
+        let Some(value) = self.environment.get(&key) else {
+            self.set_last_error(203)?;
+            return Ok(0);
+        };
+        let bytes = text_bytes(value, wide);
+        let count = bytes.len() as u64 / if wide { 2 } else { 1 };
+        if self.win_arg(2)? < count {
+            return Ok(count);
+        }
+        self.cpu.write(self.win_arg(1)?, &bytes)?;
+        Ok(count - 1)
+    }
+
+    /// 将 SetEnvironmentVariableA/W 写入独立 guest 环境。
+    fn setenv(&mut self, wide: bool) -> Result<u64, Error> {
+        let name = self.string(self.win_arg(0)?, wide)?;
+        let pointer = self.win_arg(1)?;
+        let value = if pointer == 0 {
+            None
+        } else {
+            Some(self.string(pointer, wide)?)
+        };
+        if self.set_environment(&name, value.as_deref()).is_err() {
+            self.set_last_error(87)?;
+            return Ok(0);
+        }
+        Ok(1)
+    }
+
+    /// Win32 虚拟内存 API 和 Python 共享同一份分配账本。
+    fn virtual_memory(&mut self, api: Builtin) -> Result<u64, Error> {
+        let address = self.win_arg(0)?;
+        let size = self.win_arg(1)?;
+        let flags = dword(self.win_arg(2)?);
+        let result = (|| match api {
+            Builtin::VirtualAlloc => {
+                let protection = Protection::try_from(dword(self.win_arg(3)?))?;
+                match (flags, address) {
+                    (0x2000, _) => self.memory.reserve(&mut self.cpu, address, size, None),
+                    (0x3000, _) | (0x1000, 0) => {
+                        self.memory
+                            .reserve(&mut self.cpu, address, size, Some(protection))
+                    }
+                    (0x1000, _) => {
+                        self.memory
+                            .protect(&mut self.cpu, address, size, protection, true)?;
+                        Ok(address & !(PAGE_SIZE - 1))
+                    }
+                    _ => Err(Error::MemoryRequest),
+                }
+            }
+            Builtin::VirtualFree if flags == 0x8000 && size == 0 => {
+                self.release(address).map(|()| 1)
+            }
+            Builtin::VirtualProtect => {
+                let out = self.win_arg(3)?;
+                if out == 0 {
+                    return Err(Error::MemoryRequest);
+                }
+                let old = self.protect(address, size, Protection::try_from(flags)?)?;
+                self.cpu.write(out, &(old as u32).to_le_bytes())?;
+                Ok(1)
+            }
+            _ => Err(Error::MemoryRequest),
+        })();
+        match result {
+            Err(Error::MemoryRequest) => {
+                self.set_last_error(87)?;
+                Ok(0)
+            }
+            other => other,
+        }
+    }
+
+    /// `RegOpenKeyEx` 和 `RegCreateKeyEx` 的共同路径。
+    fn registry_open(&mut self, wide: bool, create: bool) -> Result<u32, Error> {
+        let root = self.win_arg(0)?;
+        let subkey = self.win_arg(1)?;
+        let path = if subkey == 0 {
+            String::new()
+        } else {
+            self.string(subkey, wide)?
+        };
+        let out = self.win_arg(if create { 7 } else { 4 })?;
+        if out == 0 {
+            return Ok(87);
+        }
+        match self.registry.open(root, &path, create) {
+            Ok((handle, new)) => {
+                self.cpu.write(out, &handle.to_le_bytes())?;
+                if create {
+                    let disposition = self.win_arg(8)?;
+                    if disposition != 0 {
+                        let value = if new { 1_u32 } else { 2_u32 };
+                        self.cpu.write(disposition, &value.to_le_bytes())?;
+                    }
+                }
+                Ok(0)
+            }
+            Err(code) => Ok(code),
+        }
+    }
+
+    /// `RegQueryValueEx` 返回值类型和必需长度，并处理缓冲区过小的状态。
+    fn registry_query(&mut self, wide: bool) -> Result<u32, Error> {
+        let handle = self.win_arg(0)?;
+        let pointer = self.win_arg(1)?;
+        let name = if pointer == 0 {
+            String::new()
+        } else {
+            self.string(pointer, wide)?
+        };
+        let kind = self.win_arg(3)?;
+        let out = self.win_arg(4)?;
+        let length = self.win_arg(5)?;
+        if out != 0 && length == 0 {
+            return Ok(87);
+        }
+        let value = match self.registry.query(handle, &name) {
+            Ok(value) => value,
+            Err(code) => return Ok(code),
+        };
+        let bytes = if !wide && string_value(value.kind) {
+            let chars = value
+                .data
+                .chunks_exact(2)
+                .map(|part| u16::from_le_bytes([part[0], part[1]]))
+                .collect::<Vec<_>>();
+            String::from_utf16(&chars)
+                .map_err(|_| Error::Input("注册表字符串不是有效 UTF-16"))?
+                .into_bytes()
+        } else {
+            value.data.clone()
+        };
+        if kind != 0 {
+            self.cpu.write(kind, &value.kind.to_le_bytes())?;
+        }
+        if length != 0 {
+            let mut available = [0; 4];
+            if out != 0 {
+                self.cpu.read(length, &mut available)?;
+            }
+            let size =
+                u32::try_from(bytes.len()).map_err(|_| Error::Input("注册表值超出 DWORD 长度"))?;
+            self.cpu.write(length, &size.to_le_bytes())?;
+            if out != 0 {
+                if u32::from_le_bytes(available) < size {
+                    return Ok(234);
+                }
+                self.cpu.write(out, &bytes)?;
+            }
+        }
+        Ok(0)
+    }
+
+    /// `RegSetValueEx` 将 A 版字符串转换为注册表的 UTF-16LE 存储格式。
+    fn registry_set(&mut self, wide: bool) -> Result<u32, Error> {
+        let handle = self.win_arg(0)?;
+        let pointer = self.win_arg(1)?;
+        let name = if pointer == 0 {
+            String::new()
+        } else {
+            self.string(pointer, wide)?
+        };
+        let kind = dword(self.win_arg(3)?);
+        let size = dword(self.win_arg(5)?) as usize;
+        if size > 16 * 1024 * 1024 || (wide && string_value(kind) && size % 2 != 0) {
+            return Ok(87);
+        }
+        let mut data = vec![0; size];
+        if size != 0 {
+            self.cpu.read(self.win_arg(4)?, &mut data)?;
+        }
+        if !wide && string_value(kind) {
+            let Ok(text) = std::str::from_utf8(&data) else {
+                return Ok(87);
+            };
+            data = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        }
+        Ok(self
+            .registry
+            .set(handle, &name, Value { data, kind })
+            .err()
+            .unwrap_or(0))
+    }
+}
+
+/// 编码以 NUL 结束的 Windows API 字符串。
+fn text_bytes(value: &str, wide: bool) -> Vec<u8> {
+    if wide {
+        value
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    } else {
+        value.bytes().chain([0]).collect()
+    }
+}
+
+/// `REG_SZ、REG_EXPAND_SZ` 和 `REG_MULTI_SZ` 有 A/W 编码投影。
+fn string_value(kind: u32) -> bool {
+    matches!(kind, 1 | 2 | 7)
+}
+
+/// 按 Win32 DWORD ABI 截取寄存器低位。
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn dword(value: u64) -> u32 {
+    value as u32
+}

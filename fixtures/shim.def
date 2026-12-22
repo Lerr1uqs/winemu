@@ -1,0 +1,3 @@
+LIBRARY SCRIPT-SHIM.dll
+EXPORTS
+    Score

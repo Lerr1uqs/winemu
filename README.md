@@ -1,0 +1,75 @@
+# WinEmu
+
+WinEmu 是一个用 Python 编写补环境脚本、由 Rust 和 Unicorn 执行 Windows x64 PE 的用户态模拟器。它沿用 Rundroid 的装配思路，将 PE 装载、CPU、Windows 环境和脚本接口分开。PE 依赖解析及 Windows API 模拟参考 [Qiling](https://github.com/qilingframework/qiling)。
+
+## 安装和验收
+
+宿主需要 Rust 1.85 或更新版本、uv、CMake、可用的 C/C++ 工具链和 libclang。构造测试 PE 另外需要 LLVM 的 `clang`、`lld-link` 和 `llvm-dlltool`。它们通过 `PATH` 查找，也可以分别设置 `WINEMU_CLANG`、`WINEMU_LLD_LINK`、`WINEMU_DLLTOOL`。Python 扩展使用 CPython 3.11+ 的稳定 ABI，项目默认用 uv 选择 3.13。
+
+```sh
+uv sync --locked
+uv run python scripts/build_fixtures.py
+uv run python examples/run_fixture.py build/fixtures/main.exe
+uv run python scripts/full_test.py --keep-logs
+```
+
+用授权取得的 Windows x64 DLL 验证真实系统库。可以提供整套 System32，也可以只提供目标和所需依赖。`apisetschema.dll` 存在时会读取其中的默认 API-set 宿主映射。
+
+```sh
+uv run python scripts/full_test.py --system32 /mnt/c/Windows/System32 --keep-logs
+```
+
+本地 wheel 可用 `uv build --wheel` 构建。发行前需要确认 WinEmu 自身的发布许可和其 [Unicorn 依赖的许可证](https://github.com/unicorn-engine/unicorn/blob/master/COPYING)。
+
+## Python 入口
+
+```python
+from winemu import CallContext, Emulator, Hive
+
+emu = Emulator(
+    dll_dirs=["./application-dlls"],
+    system32="./windows-x64-system32",
+    environment={"MODE": "test"},
+    command_line="app.exe --check",
+    current_directory=r"C:\app",
+)
+emu.mount_file("settings.ini", b"mode=test\n")
+emu.set_registry(Hive.CURRENT_USER, r"Software\WinEmu", "Score", 23)
+
+@emu.hook_api("kernel32.dll", "GetCurrentProcessId")
+def process_id(ctx: CallContext) -> int:
+    # 也可把 emu.resolve(某模块, 某导出) 的实际地址传给 ctx.call。
+    address = emu.resolve("ucrtbase.dll", "malloc")
+    buffer = ctx.call(address, 64)
+    ctx.write(buffer, b"guest")
+    return 4242
+
+exe = emu.load("app.exe")
+with emu.trace(exe.base, exe.base + exe.size) as trace:
+    status = emu.run(exe)
+events, dropped = emu.take_events()
+```
+
+| Python API | 用法 |
+| --- | --- |
+| `load(path)`、`modules`、`resolve(module, symbol)` | 自动解析静态导入、映射 DLL、执行进程初始化。导出支持名字和序号 |
+| `run(exe)`、`call(address, *args)` | 运行 EXE 入口，或用 Microsoft x64 整数 ABI 调用函数 |
+| `hook_api(dll, symbol)` | 装载前注册可替代真实导入的 Python API。内置 API 的跳板保持地址稳定 |
+| `interceptor.attach(address, on_enter=..., on_leave=...)` | 观察实际函数的参数与返回。入口回调返回整数可替代函数，返回回调返回整数可改写 RAX |
+| `ctx.call(addr, *args)`、`ctx.call_original(*args)` | 在当前线程和原调用的预算下执行嵌套调用。恢复寄存器和停点，保留 guest 内存修改 |
+| `allocate`、`protect`、`free`、`read`、`write` | 操作虚拟地址。脚本内存读写用于调试，可访问 guest 指令权限禁止直接访问的已映射页 |
+| `breakpoint`、`trace`、`take_events` | 指令前断点、按地址过滤的指令轨迹，以及模块、API、线程和输出事件 |
+| `mount_file`、`set_environment`、`set_registry` | 每个实例拥有独立的只读文件、环境变量和注册表 |
+
+API hook 里的 `ctx.call` 会在 Unicorn 停止后开启另一段执行。调用原 Interceptor 对应的函数时用 `ctx.call_original`。这会跳过本次入口拦截，允许回调先拿到原函数结果，再决定是否替代外层调用。
+
+## 支持范围
+
+- PE32+ AMD64 用户态 EXE/DLL。支持基址冲突后的 DIR64 修正、静态导入的多 DLL 装载、导出转发、静态 TLS 和 DLL 初始化。默认从目标目录、`dll_dirs` 和 `system32` 查找 DLL。
+- Win32 API 首批实现覆盖进程身份、命令行、环境变量、模块句柄和动态装载、线程调度和等待、页分配、堆的基本分配、注册表、只读文件和标准输出。A 版字符串按 UTF-8 投影，W 版按 UTF-16LE 投影。
+- 线程在一个宿主线程内按指令时间片调度，使用独立的栈、TEB、LastError 和 TLS。当前支持线程句柄等待、`Sleep` 和有限超时。
+- 静态加载遇到缺失导入会给出 DLL 和符号名。普通 DLL 可用 Python 补环境或从已配置的目录取得。真实系统库已验收的路径是 System32 的 `ntdll.dll!RtlCompareMemory`。
+- 当前尚缺完整 NT syscall、SEH/unwind、延迟导入、API-set 的按导入者覆盖、PEB 模块链表、GUI/COM 及完整 Windows API 覆盖。调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。页保护实现覆盖显式分配区间，Win32 的虚拟内存、文件和注册表 API 是子集。
+- 验收宿主为 Linux/WSL。Windows 和 macOS 宿主的发行构建与验证仍待完成。
+
+[设计说明](design.md) · [结构和执行流程](visualized/index.html)

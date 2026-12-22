@@ -1,0 +1,29 @@
+# WinEmu Design
+
+WinEmu 将 PE 装载、机器执行和 Windows 进程模型分成独立的 Rust crate，通过一个 `GuestRuntime` 对外提供代码与脚本共同使用的执行入口。Python 门面负责回调与脚本表达，运行状态由 Rust 持有。PE 装载遵循 Microsoft 的 [PE 格式说明](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)，入口和跳板沿用 [Microsoft x64 ABI](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)。
+
+## impl
+
+### PE parsing and loading
+
+- `Image::parse(&[u8]) -> Result<Image, Error>` 提取 PE32+ 节、入口、导入、导出、重定位和静态 TLS。导入符号以 `Symbol::Name` 和 `Symbol::Ordinal` 表示。
+- `Modules` 持有已发布映像。`LoadPlan` 从显式目录按 Windows DLL 名查找，为新增映像选择首选基址或固定区域内的 64 KiB 对齐基址。遍历已引用的 PE 和导出转发，先确定全部 IAT 地址，再写入映像、重定位和 IAT，并按节的 COFF 标记设置 Unicorn 页权限。初始化遍历对同一模块只入队一次。
+- `DllMain` 及 TLS 回调通过独立返回跳板串接。调用来源可以是外部装载、EXE 启动，也可以是 guest 调用 `LoadLibraryA/W`。真实系统依赖可以放在独立的 System32 目录。API-set 默认宿主由版本 6 命名空间解析。
+
+### Execution and reentry
+
+- `Machine` 持有一个 Unicorn 实例。全局执行 hook 产生可恢复停点并计数。API 和返回跳板均从 Unicorn 返回 Rust 后派发。
+- `abi::FrameArgs` 指定入口、栈界限、参数与返回跳板。进入函数时 `RSP + 8` 按 16 字节对齐，四个整数寄存器参数后有 32 字节 shadow space，剩余参数按参数顺序写入栈。
+- `GuestRuntime::start_nested(addr, args, original)` 保存当前线程的 Unicorn CPU context、暂停原因和断点恢复标记，从已暂停的 SP 以下建立新帧。嵌套返回跳板恢复那份状态。内存、Windows 对象和本次调用的指令预算在整个调用链共享。按 guest 线程保存上下文使另一工作线程可在外层脚本回调期间运行。
+- Interceptor 在函数入口将当前返回地址换成返回跳板，并以线程为单位记录真实返回地址。入口替代结果以及原函数正常返回都进入同一条 on_leave 路径。脚本回调抛错停止当前运行，寄存器和内存仍可用于诊断。
+
+### Windows process model
+
+- `Scheduler` 按线程号循环调度，默认时间片为 1000 指令。不同线程有独立的 CPU context、栈和 TEB。等待使用虚拟毫秒时间。没有就绪线程时推进到最近计时器，有无限等待且没有可触发的条件时报出死锁。
+- `Process` 的 PEB、TEB 前缀由 `zerocopy` 写入。静态 TLS 模板由 loader 安装到每个线程，索引和 TLS 向量通过 guest 内存提供给真实编译代码。线程创建和退出会派发已初始化模块的 TLS 与 DLL 线程通知。
+- `Memory` 维护用户分配范围及页状态，供 Python 和 Win32 VirtualAlloc/VirtualProtect/VirtualFree 共享。文件、环境变量和注册表均为 runtime 自身的状态。文件字节由脚本显式挂载，标准输出产生带字节内容的事件。
+- `EventRecord` 保存模块活动、API、断点、Interceptor、线程调度、进程退出和输出。指令 trace 另有地址过滤和容量限制。
+
+### Verification
+
+`scripts/full_test.py` 走正常 PyO3 安装及 Rust workspace 测试路径。C fixture 由 Clang 和 LLD 现场编译。组合用例验证冲突基址、按序号和转发导入、嵌套 DllMain、每线程静态 TLS、注册表缓冲区重试、文件游标、页保护和多线程退出。在 API hook 中嵌套调用原生分配函数，断言外层寄存器、栈参数和返回后的内存。可选系统库用例通过真实 Windows `ntdll.dll` 的导出执行机器码。

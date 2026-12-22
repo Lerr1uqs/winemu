@@ -1,0 +1,5 @@
+LIBRARY Bridge.dll
+EXPORTS
+    BridgeValue
+    WinFixtureMalloc
+    Forwarded=LEAF.#7

@@ -1,0 +1,259 @@
+//! Unicorn x86-64 后端，负责机器状态和可恢复的执行停点。
+
+use std::{collections::BTreeSet, ops::Range};
+
+use thiserror::Error;
+use unicorn_engine::{Arch, Context, Mode, Unicorn, X86Insn, uc_error};
+pub use unicorn_engine::{Prot, RegisterX86 as Register};
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("Unicorn 错误：{0:?}")]
+    Unicorn(#[from] uc_error),
+    #[error("guest 在 RIP={rip:#x} 执行失败：{cause:?}")]
+    Execution { rip: u64, cause: uc_error },
+    #[error("Unicorn 在 RIP={0:#x} 意外停止")]
+    UnexpectedStop(u64),
+    #[error("已有活动的指令 trace")]
+    TraceActive,
+}
+
+/// 运行时需要处理的机器停点。
+#[derive(Debug, Clone, Copy)]
+pub enum Stop {
+    Return,
+    Trap(u64),
+    Breakpoint(u64),
+    Budget(u64),
+    Syscall(u64),
+    Timeslice,
+}
+
+struct Control {
+    return_address: u64,
+    traps: Range<u64>,
+    breakpoints: BTreeSet<u64>,
+    remaining: u64,
+    slice: u64,
+    trace: Option<Trace>,
+    thread: u32,
+    skip_breakpoint: Option<u64>,
+    stop: Option<Stop>,
+}
+
+/// 持有单线程 Unicorn 实例和每次入口调用的初始 CPU 状态。
+pub struct CpuState(Context);
+
+/// 一条 guest 指令，记录执行前的线程、地址与长度。
+#[derive(Clone, Copy, Debug)]
+pub struct Instruction {
+    pub thread: u32,
+    pub address: u64,
+    pub size: u32,
+}
+
+struct Trace {
+    range: Range<u64>,
+    limit: usize,
+    instructions: Vec<Instruction>,
+    dropped: u64,
+}
+
+/// 独占的机器及其运行控制。
+pub struct Machine {
+    uc: Unicorn<'static, Control>,
+    initial: Context,
+}
+
+impl Machine {
+    /// 初始化 x64 CPU，设置 GS 基址并安装统一的执行停点。
+    pub fn new(teb: u64, return_address: u64, traps: Range<u64>) -> Result<Self, Error> {
+        let control = Control {
+            return_address,
+            traps,
+            breakpoints: BTreeSet::new(),
+            remaining: 0,
+            slice: 0,
+            trace: None,
+            thread: 0,
+            skip_breakpoint: None,
+            stop: None,
+        };
+        let mut uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_64, control)?;
+        uc.reg_write(Register::GS_BASE, teb)?;
+        uc.reg_write(Register::EFLAGS, 2)?;
+        let initial = uc.context_init()?;
+
+        uc.add_code_hook(1, 0, |uc, pc, size| {
+            let state = uc.get_data_mut();
+            let skip = state.skip_breakpoint.take() == Some(pc);
+            let stop = if pc == state.return_address {
+                Some(Stop::Return)
+            } else if !skip && state.breakpoints.contains(&pc) {
+                Some(Stop::Breakpoint(pc))
+            } else if state.remaining == 0 {
+                Some(Stop::Budget(pc))
+            } else {
+                if state.slice == 0 {
+                    state.stop = Some(Stop::Timeslice);
+                    let _ = uc.emu_stop();
+                    return;
+                }
+                state.slice -= 1;
+                if !state.traps.contains(&pc) {
+                    if let Some(trace) = &mut state.trace {
+                        if trace.range.contains(&pc) {
+                            if trace.instructions.len() < trace.limit {
+                                trace.instructions.push(Instruction {
+                                    thread: state.thread,
+                                    address: pc,
+                                    size,
+                                });
+                            } else {
+                                trace.dropped += 1;
+                            }
+                        }
+                    }
+                }
+                // API 跳板也占一个配额，反复调用 stub 的 guest 仍受同一次调用预算限制。
+                state.remaining -= 1;
+                state.traps.contains(&pc).then_some(Stop::Trap(pc))
+            };
+            if let Some(stop) = stop {
+                state.stop = Some(stop);
+                let _ = uc.emu_stop();
+            }
+        })?;
+        for instruction in [X86Insn::SYSCALL, X86Insn::SYSENTER] {
+            uc.add_insn_sys_hook(instruction, 1, 0, |uc| {
+                // 直接系统调用没有用户态 Win32 语义，遇到时保留指令地址。
+                uc.get_data_mut().stop =
+                    Some(Stop::Syscall(uc.reg_read(Register::RIP).unwrap_or(0)));
+                let _ = uc.emu_stop();
+            })?;
+        }
+        Ok(Self { uc, initial })
+    }
+
+    /// 恢复独立入口调用的 CPU 初始状态，并设置整次调用共享的预算。
+    pub fn begin(&mut self, budget: u64) -> Result<(), Error> {
+        self.uc.context_restore(&self.initial)?;
+        let state = self.uc.get_data_mut();
+        state.remaining = budget;
+        state.skip_breakpoint = None;
+        Ok(())
+    }
+
+    /// 注册 guest 指令地址上的前置断点。
+    pub fn breakpoint(&mut self, address: u64) {
+        self.uc.get_data_mut().breakpoints.insert(address);
+    }
+
+    /// 从当前 RIP 执行到下一个停点。
+    pub fn resume(&mut self, quantum: u64, thread: u32) -> Result<Stop, Error> {
+        let pc = self.reg(Register::RIP)?;
+        let state = self.uc.get_data_mut();
+        state.stop = None;
+        state.slice = quantum;
+        state.thread = thread;
+        if let Err(cause) = self.uc.emu_start(pc, 0, 0, 0) {
+            return Err(Error::Execution {
+                rip: self.reg(Register::RIP)?,
+                cause,
+            });
+        }
+        match self.uc.get_data_mut().stop.take() {
+            Some(stop @ Stop::Breakpoint(address)) => {
+                // 继续时只跳过这一次断点，后续循环回到同一地址会再次暂停。
+                self.uc.get_data_mut().skip_breakpoint = Some(address);
+                Ok(stop)
+            }
+            Some(stop) => Ok(stop),
+            None => Err(Error::UnexpectedStop(self.reg(Register::RIP)?)),
+        }
+    }
+
+    /// 取走当前断点的一次性恢复标记，避免嵌套运行消费外层标记。
+    pub fn take_breakpoint_resume(&mut self) -> Option<u64> {
+        self.uc.get_data_mut().skip_breakpoint.take()
+    }
+
+    /// 恢复外层调用的断点标记，或者允许显式调用原始函数。
+    pub fn set_breakpoint_resume(&mut self, address: Option<u64>) {
+        self.uc.get_data_mut().skip_breakpoint = address;
+    }
+
+    /// 保存当前寄存器、标志和段基址，用于 guest 线程切换。
+    pub fn snapshot(&self) -> Result<CpuState, Error> {
+        Ok(CpuState(self.uc.context_init()?))
+    }
+
+    /// 恢复线程寄存器而保留共享 guest 内存及指令预算。
+    pub fn restore(&mut self, context: &CpuState) -> Result<(), Error> {
+        Ok(self.uc.context_restore(&context.0)?)
+    }
+
+    /// 初始化新的 guest 线程寄存器和 GS 基址。
+    pub fn fresh(&mut self, teb: u64) -> Result<(), Error> {
+        self.uc.context_restore(&self.initial)?;
+        self.set_reg(Register::GS_BASE, teb)
+    }
+
+    /// 记录给定地址范围内的指令，并限制单次采集体积。
+    pub fn start_trace(&mut self, range: Range<u64>, limit: usize) -> Result<(), Error> {
+        let state = self.uc.get_data_mut();
+        if state.trace.is_some() {
+            return Err(Error::TraceActive);
+        }
+        state.trace = Some(Trace {
+            range,
+            limit,
+            instructions: Vec::new(),
+            dropped: 0,
+        });
+        Ok(())
+    }
+
+    /// 停止采集并取出记录及超过上限的条数。
+    pub fn stop_trace(&mut self) -> (Vec<Instruction>, u64) {
+        self.uc.get_data_mut().trace.take().map_or_else(
+            || (Vec::new(), 0),
+            |trace| (trace.instructions, trace.dropped),
+        )
+    }
+
+    /// 解除 guest 页映射。
+    pub fn unmap(&mut self, address: u64, size: u64) -> Result<(), Error> {
+        Ok(self.uc.mem_unmap(address, size)?)
+    }
+
+    /// 映射对齐的 guest 页。
+    pub fn map(&mut self, address: u64, size: u64, permissions: Prot) -> Result<(), Error> {
+        Ok(self.uc.mem_map(address, size, permissions)?)
+    }
+
+    /// 设置对齐的 guest 页权限。
+    pub fn protect(&mut self, address: u64, size: u64, permissions: Prot) -> Result<(), Error> {
+        Ok(self.uc.mem_protect(address, size, permissions)?)
+    }
+
+    /// 读取 guest 内存。
+    pub fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        Ok(self.uc.mem_read(address, bytes)?)
+    }
+
+    /// 写入 guest 内存。
+    pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
+        Ok(self.uc.mem_write(address, bytes)?)
+    }
+
+    /// 读取 x64 寄存器。
+    pub fn reg(&self, register: Register) -> Result<u64, Error> {
+        Ok(self.uc.reg_read(register)?)
+    }
+
+    /// 写入 x64 寄存器。
+    pub fn set_reg(&mut self, register: Register, value: u64) -> Result<(), Error> {
+        Ok(self.uc.reg_write(register, value)?)
+    }
+}

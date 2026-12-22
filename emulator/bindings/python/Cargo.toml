@@ -1,0 +1,18 @@
+[package]
+name = "winemu-bindings-python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "_winemu"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+pyo3.workspace = true
+winemu-guest-runtime.workspace = true

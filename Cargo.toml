@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "emulator/pe",
+    "emulator/backends/unicorn",
+    "emulator/os/windows",
+    "emulator/guest-runtime",
+    "emulator/bindings/python",
+    "emulator/integrated-test",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.dependencies]
+winemu-pe = { path = "emulator/pe" }
+winemu-backend-unicorn = { path = "emulator/backends/unicorn" }
+winemu-windows = { path = "emulator/os/windows" }
+winemu-guest-runtime = { path = "emulator/guest-runtime" }
+object = { version = "0.39", default-features = false, features = ["pe", "read_core", "std", "unaligned"] }
+pyo3 = { version = "0.24", features = ["abi3-py311", "extension-module"] }
+thiserror = "2"
+unicorn-engine = { version = "=2.1.5", default-features = false, features = ["arch_x86"] }
+zerocopy = { version = "0.8", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"

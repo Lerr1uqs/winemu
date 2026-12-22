@@ -1,0 +1,21 @@
+[project]
+name = "winemu"
+version = "0.1.0"
+description = "用 Python 补环境的 Windows x64 PE 模拟器"
+requires-python = ">=3.11"
+
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[tool.maturin]
+manifest-path = "emulator/bindings/python/Cargo.toml"
+python-source = "python"
+module-name = "winemu._winemu"
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+addopts = "-p no:cacheprovider -p no:faulthandler"

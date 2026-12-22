@@ -1,0 +1,345 @@
+"""Windows x64 PE 执行、补环境及观测接口。"""
+
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from enum import IntEnum
+from os import PathLike
+from pathlib import Path
+from typing import Literal, TypeAlias
+
+from ._winemu import EventRecord, Instruction, Module, NativeRuntime, StopKind, WinEmuError
+
+PathArg: TypeAlias = str | PathLike[str]
+Symbol: TypeAlias = str | int
+Register: TypeAlias = Literal[
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10",
+    "r11", "r12", "r13", "r14", "r15", "rip", "rflags", "gs_base",
+]
+RegistryData: TypeAlias = str | int | bytes | tuple[str, ...]
+DEFAULT_BUDGET = 10_000_000
+
+
+class Protection(IntEnum):
+    """Windows PAGE_* 保护标志。"""
+
+    NONE = 1
+    READ = 2
+    READ_WRITE = 4
+    EXECUTE = 0x10
+    READ_EXECUTE = 0x20
+    READ_WRITE_EXECUTE = 0x40
+
+
+class Hive(IntEnum):
+    """虚拟注册表预定义根键。"""
+
+    CLASSES_ROOT = 0x80000000
+    CURRENT_USER = 0x80000001
+    LOCAL_MACHINE = 0x80000002
+    USERS = 0x80000003
+    CURRENT_CONFIG = 0x80000005
+
+
+class RegistryType(IntEnum):
+    """支持的 Windows 注册表数据类型。"""
+
+    SZ = 1
+    EXPAND_SZ = 2
+    BINARY = 3
+    DWORD = 4
+    MULTI_SZ = 7
+    QWORD = 11
+
+
+class ProcessExited(WinEmuError):
+    """导出函数或 DLL 初始化中发生了进程退出。"""
+
+    def __init__(self, code: int):
+        """保留 guest ExitProcess 的 DWORD 退出码。"""
+        self.code = code
+        super().__init__(f"guest process exited with code {code}")
+
+
+class CallContext:
+    """当前线程的回调视图，在 API、Interceptor 或断点回调内使用。"""
+
+    def __init__(self, native: NativeRuntime, invoke: Callable[[int, tuple[int, ...], bool], int]):
+        """绑定当前 Unicorn 停点和 Rust 嵌套执行入口。"""
+        self._native = native
+        self._invoke = invoke
+
+    def call(self, address: int, *args: int) -> int:
+        """在当前 guest 线程内调用函数，返回后继续当前 hook。"""
+        return self._invoke(address, args, False)
+
+    def call_original(self, *args: int) -> int:
+        """在 Interceptor 入口调用一次原函数，绕过本次入口拦截。"""
+        return self._invoke(self.reg("rip"), args, True)
+
+    @property
+    def thread(self) -> int:
+        """当前 guest 线程号。"""
+        return self._native.thread()
+
+    @property
+    def last_error(self) -> int:
+        """当前线程 TEB 的 LastErrorValue。"""
+        return self._native.last_error()
+
+    @last_error.setter
+    def last_error(self, value: int) -> None:
+        """更新当前线程错误码。"""
+        self._native.set_last_error(value)
+
+    @property
+    def result(self) -> int:
+        """返回回调中的整数结果 RAX。"""
+        return self.reg("rax")
+
+    def arg(self, index: int) -> int:
+        """从入口调用约定读取指定参数，索引从 0 开始。"""
+        return self._native.argument(index)
+
+    def reg(self, register: Register) -> int:
+        """读取当前停点的通用寄存器。"""
+        return self._native.register(register)
+
+    def read(self, address: int, size: int) -> bytes:
+        """读取 guest 字节。"""
+        return self._native.read(address, size)
+
+    def write(self, address: int, data: bytes) -> None:
+        """将补环境结果写入 guest。"""
+        self._native.write(address, data)
+
+
+ApiHook: TypeAlias = Callable[[CallContext], int]
+BreakHook: TypeAlias = Callable[[CallContext], None]
+NativeHook: TypeAlias = Callable[[CallContext], int | None]
+
+
+@dataclass(frozen=True)
+class _Hooks:
+    """同一个原生函数的一组入口与返回回调。"""
+
+    enter: NativeHook | None
+    leave: NativeHook | None
+
+
+@dataclass
+class Trace:
+    """trace 上下文退出后填充记录和丢弃数量。"""
+
+    instructions: list[Instruction] = field(default_factory=list)
+    dropped: int = 0
+
+
+class Interceptor:
+    """以 Windows x64 整数调用约定拦截函数。"""
+
+    def __init__(self, native: NativeRuntime):
+        """持有原生入口编号及其脚本回调。"""
+        self._native = native
+        self._hooks: list[_Hooks] = []
+
+    def attach(
+        self,
+        address: int,
+        *,
+        on_enter: NativeHook | None = None,
+        on_leave: NativeHook | None = None,
+    ) -> None:
+        """入口返回整数时跳过原函数。返回回调返回整数时改写 RAX。"""
+        if on_enter is None and on_leave is None:
+            raise ValueError("at least one interceptor callback is required")
+        self._native.intercept(address, len(self._hooks))
+        self._hooks.append(_Hooks(on_enter, on_leave))
+
+    def _call(self, identifier: int, entering: bool, context: CallContext) -> int | None:
+        """派发当前停点的 Interceptor 回调。"""
+        hooks = self._hooks[identifier]
+        callback = hooks.enter if entering else hooks.leave
+        return None if callback is None else callback(context)
+
+
+class Emulator:
+    """一次独立的 Windows x64 用户态模拟进程。"""
+
+    def __init__(
+        self,
+        *,
+        dll_dirs: Iterable[PathArg] = (),
+        system32: PathArg | None = None,
+        environment: Mapping[str, str] | None = None,
+        command_line: str | None = None,
+        current_directory: str | None = None,
+        api_sets: Mapping[str, str] | None = None,
+    ):
+        """设置明确授权的 DLL 搜索路径、环境、命令行和 API-set 来源。"""
+        self._native = NativeRuntime()
+        self._apis: list[ApiHook] = []
+        self._breakpoints: dict[int, BreakHook] = {}
+        self.interceptor = Interceptor(self._native)
+        for directory in dll_dirs:
+            self._native.add_dll_directory(Path(directory))
+        if system32 is not None:
+            self._native.add_dll_directory(Path(system32))
+        if environment is not None:
+            for key, value in environment.items():
+                self.set_environment(key, value)
+        if command_line is not None:
+            self._native.set_command_line(command_line)
+        if current_directory is not None:
+            self._native.set_directory(current_directory)
+        if api_sets is not None:
+            for contract, host in api_sets.items():
+                self._native.api_set(contract, host)
+
+    @property
+    def modules(self) -> list[Module]:
+        """当前已装载的 PE 模块，包括自动解析的真实 DLL。"""
+        return self._native.modules()
+
+    def load(self, path: PathArg, *, initialize: bool = True, budget: int = DEFAULT_BUDGET) -> Module:
+        """装载主 EXE 或 DLL，自动发现依赖并按依赖顺序初始化。"""
+        module = self._native.load(Path(path))
+        if initialize:
+            self.initialize(budget=budget)
+        return module
+
+    def initialize(self, *, budget: int = DEFAULT_BUDGET) -> None:
+        """执行当前待处理的 DLL_PROCESS_ATTACH。"""
+        if self._native.start_initializers(budget):
+            self._drive()
+
+    def resolve(self, module: Module | str, symbol: Symbol) -> int:
+        """按导出名称或序号查找 guest 地址。"""
+        return self._native.resolve(module if isinstance(module, str) else module.name, symbol)
+
+    def run(self, module: Module, *, budget: int = DEFAULT_BUDGET) -> int:
+        """执行主 EXE，返回 ExitProcess 退出码或入口返回的 RAX。"""
+        self._native.start_exe(module.base, budget)
+        return self._drive(allow_exit=True)
+
+    def call(self, address: int, *args: int, budget: int = DEFAULT_BUDGET) -> int:
+        """按 Microsoft x64 ABI 调用整数或指针签名的函数。"""
+        self._native.start_call(address, args, budget)
+        return self._drive()
+
+    def hook_api(self, library: str, symbol: Symbol) -> Callable[[ApiHook], ApiHook]:
+        """注册 API 替代实现。真实 DLL 的导入在装载时绑定到已注册 hook。"""
+        def register(callback: ApiHook) -> ApiHook:
+            """把装饰的函数关联到稳定的 Win32 跳板。"""
+            self._native.register_api(library, symbol, len(self._apis))
+            self._apis.append(callback)
+            return callback
+
+        return register
+
+    def breakpoint(self, address: int, callback: BreakHook) -> None:
+        """在执行指定 guest 指令前调用脚本。"""
+        if address <= 0:
+            raise ValueError("breakpoint address must be positive")
+        self._native.breakpoint(address)
+        self._breakpoints[address] = callback
+
+    def allocate(self, size: int, protection: Protection = Protection.READ_WRITE) -> int:
+        """分配 guest 缓冲区并返回基址。"""
+        return self._native.allocate(size, protection)
+
+    def protect(self, address: int, size: int, protection: Protection) -> Protection:
+        """修改用户缓冲区的页权限并返回原权限。"""
+        return Protection(self._native.protect(address, size, protection))
+
+    def free(self, address: int) -> None:
+        """释放用户缓冲区。"""
+        self._native.release(address)
+
+    def read(self, address: int, size: int) -> bytes:
+        """读取 guest 内存。"""
+        return self._native.read(address, size)
+
+    def write(self, address: int, data: bytes) -> None:
+        """写入 guest 内存。"""
+        self._native.write(address, data)
+
+    def mount_file(self, path: str, data: bytes) -> None:
+        """将字节挂载到 guest 只读文件系统。"""
+        self._native.mount_file(path, data)
+
+    def set_environment(self, key: str, value: str | None) -> None:
+        """修改虚拟环境变量，None 表示删除。"""
+        self._native.set_environment(key, value)
+
+    def set_registry(
+        self, hive: Hive, path: str, name: str, value: RegistryData, *, kind: RegistryType | None = None,
+    ) -> None:
+        """添加虚拟注册表初始值，可显式指定 REG_* 数据类型。"""
+        if isinstance(value, str):
+            kind = RegistryType.SZ if kind is None else kind
+            if kind not in (RegistryType.SZ, RegistryType.EXPAND_SZ):
+                raise ValueError("string data requires SZ or EXPAND_SZ")
+            data = (value + "\0").encode("utf-16-le")
+        elif isinstance(value, int):
+            kind = (RegistryType.DWORD if value <= 0xFFFFFFFF else RegistryType.QWORD) if kind is None else kind
+            if kind not in (RegistryType.DWORD, RegistryType.QWORD):
+                raise ValueError("integer data requires DWORD or QWORD")
+            data = value.to_bytes(4 if kind == RegistryType.DWORD else 8, "little")
+        elif isinstance(value, tuple):
+            kind = RegistryType.MULTI_SZ if kind is None else kind
+            if kind != RegistryType.MULTI_SZ or any("\0" in item for item in value):
+                raise ValueError("MULTI_SZ requires a tuple of NUL-free strings")
+            data = ("\0".join(value) + "\0\0").encode("utf-16-le")
+        else:
+            kind = RegistryType.BINARY if kind is None else kind
+            data = value
+        self._native.seed_registry(hive, path, name, kind, data)
+
+    @contextmanager
+    def trace(self, start: int = 0, end: int = 0xFFFFFFFFFFFFFFFF, *, limit: int = 100_000) -> Iterator[Trace]:
+        """采集给定地址范围的指令、线程号和截断数量。"""
+        trace = Trace()
+        self._native.start_trace(start, end, limit)
+        try:
+            yield trace
+        finally:
+            trace.instructions, trace.dropped = self._native.stop_trace()
+
+    def take_events(self) -> tuple[list[EventRecord], int]:
+        """取走结构化 guest 事件及被记录上限淘汰的数量。"""
+        return self._native.take_events()
+
+    def _invoke_nested(self, address: int, args: tuple[int, ...], original: bool) -> int:
+        """在 Unicorn 已停止时建立嵌套 guest 调用并驱动到返回。"""
+        self._native.start_nested(address, args, original)
+        return self._drive()
+
+    def _drive(self, *, allow_exit: bool = False) -> int:
+        """把 Rust 产生的停点路由到 Python，回调结束后恢复 guest。"""
+        context = CallContext(self._native, self._invoke_nested)
+        try:
+            while True:
+                stop = self._native.advance()
+                if stop.kind == StopKind.Returned:
+                    return stop.value
+                if stop.kind == StopKind.Exited:
+                    if allow_exit:
+                        return stop.value
+                    raise ProcessExited(stop.value)
+                if stop.kind == StopKind.Breakpoint:
+                    self._breakpoints[stop.value](context)
+                elif stop.kind == StopKind.Api:
+                    self._native.complete_callback(self._apis[stop.value](context))
+                else:
+                    value = self.interceptor._call(stop.value, stop.kind == StopKind.Enter, context)
+                    self._native.complete_callback(value)
+        except BaseException:
+            self._native.cancel()
+            raise
+
+
+__all__ = [
+    "CallContext", "Emulator", "EventRecord", "Hive", "Instruction", "Interceptor", "Module",
+    "ProcessExited", "Protection", "RegistryType", "Trace", "WinEmuError",
+]
