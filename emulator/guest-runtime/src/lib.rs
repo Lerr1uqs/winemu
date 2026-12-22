@@ -15,7 +15,7 @@ use std::{
 
 use thiserror::Error;
 use winemu_backend_unicorn::{CpuState, Machine, Prot, Stop};
-use winemu_pe::{Image, PAGE_SIZE};
+use winemu_pe::{Image, PAGE_SIZE, page_align};
 use winemu_windows::{
     PEB_ADDRESS, Process, ProcessMemory, TEB_ADDRESS, THREAD_ID, ThreadArgs, registry,
 };
@@ -54,6 +54,11 @@ pub enum Error {
     File {
         path: PathBuf,
         source: std::io::Error,
+    },
+    #[error("无法装载依赖 {path}: {source}")]
+    DependencyImage {
+        path: PathBuf,
+        source: winemu_pe::Error,
     },
     #[error("{0}")]
     Input(&'static str),
@@ -435,13 +440,25 @@ impl GuestRuntime {
             .reserve(&mut self.cpu, 0, size, Some(protection))
     }
 
-    /// 更新已分配 guest 缓冲区的权限，返回首个页的旧权限。
+    /// 更新已分配缓冲区或映像范围的 guest 页权限，返回首个页的旧权限。
     pub fn protect(
         &mut self,
         address: u64,
         size: u64,
         protection: Protection,
     ) -> Result<Protection, Error> {
+        let end = address
+            .checked_add(size)
+            .filter(|end| size != 0 && *end <= TRAP_BASE);
+        if let Some(end) = end {
+            let start = address & !(PAGE_SIZE - 1);
+            let end = page_align(end);
+            if self.modules.contains_range(start, end) {
+                let old = self.cpu.protection_at(start)?.ok_or(Error::MemoryRequest)?;
+                self.cpu.protect(start, end - start, protection.into())?;
+                return Ok(old.into());
+            }
+        }
         self.memory
             .protect(&mut self.cpu, address, size, protection, false)
     }

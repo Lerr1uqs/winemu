@@ -183,3 +183,18 @@ def test_rejects_overlapping_trace_without_stopping_capture(pe_images: Path) -> 
         assert emu.call(value, 2) == 9
     assert len(capture.instructions) == 6
     assert capture.dropped > 0
+
+
+def test_virtual_protect_updates_image_page_and_returns_old_flags(pe_images: Path) -> None:
+    """[TEST] DLL 的映像页接受 VirtualProtect，且能恢复原执行权限。"""
+    emu = Emulator()
+    leaf = emu.load(pe_images / "leaf.dll")
+    address = emu.resolve(leaf, 7)
+    output = emu.allocate(4)
+    protect = emu.resolve("kernel32.dll", "VirtualProtect")
+
+    assert emu.call(protect, address, 1, Protection.READ, output) == 1
+    assert int.from_bytes(emu.read(output, 4), "little") == Protection.READ_EXECUTE
+    assert emu.call(protect, address, 1, Protection.READ_EXECUTE, output) == 1
+    assert int.from_bytes(emu.read(output, 4), "little") == Protection.READ
+    assert emu.call(address, 8) == 15

@@ -34,6 +34,23 @@ impl TryFrom<u32> for Protection {
     }
 }
 
+impl From<Prot> for Protection {
+    /// 将机器中实际生效的页权限投影为 Windows PAGE_* 标志。
+    fn from(protection: Prot) -> Self {
+        match (
+            (protection & Prot::WRITE) != Prot::NONE,
+            (protection & Prot::EXEC) != Prot::NONE,
+        ) {
+            (true, true) => Self::ReadWriteExecute,
+            (true, false) => Self::ReadWrite,
+            (false, true) if (protection & Prot::READ) != Prot::NONE => Self::ReadExecute,
+            (false, true) => Self::Execute,
+            (false, false) if (protection & Prot::READ) != Prot::NONE => Self::Read,
+            (false, false) => Self::None,
+        }
+    }
+}
+
 impl From<Protection> for Prot {
     /// 映射到机器页权限。
     fn from(value: Protection) -> Self {

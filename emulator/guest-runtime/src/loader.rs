@@ -77,6 +77,14 @@ impl Modules {
         self.images.get(name).map(|image| image.module.base)
     }
 
+    /// 判断页范围是否完整落在同一个已装载映像的预留范围内。
+    pub(crate) fn contains_range(&self, start: u64, end: u64) -> bool {
+        self.images.values().any(|image| {
+            let module = &image.module;
+            start >= module.base && end <= module.base + u64::from(module.size)
+        })
+    }
+
     /// 枚举已装载的实际 PE 映像。
     pub(crate) fn list(&self) -> Vec<Module> {
         self.images
@@ -295,7 +303,12 @@ impl<'a> LoadPlan<'a> {
                 && !self.loaded.images.contains_key(&name)
             {
                 if let Some(path) = find_dll(self.dirs, &name)? {
-                    let image = Image::parse(&read_pe(&path)?)?;
+                    let image = Image::parse(&read_pe(&path)?).map_err(|source| {
+                        Error::DependencyImage {
+                            path: path.clone(),
+                            source,
+                        }
+                    })?;
                     if !image.is_dll {
                         return Err(Error::Input("依赖文件没有 PE DLL 标志"));
                     }

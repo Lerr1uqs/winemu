@@ -21,6 +21,18 @@ uv run python scripts/full_test.py --system32 /mnt/c/Windows/System32 --keep-log
 
 本地 wheel 可用 `uv build --wheel` 构建。发行前需要确认 WinEmu 自身的发布许可和其 [Unicorn 依赖的许可证](https://github.com/unicorn-engine/unicorn/blob/master/COPYING)。
 
+## 验证项目资产
+
+本地有 `assets/TestcaseCtfTuringSDK.dll` 时，运行以下用例。它实际执行 TLS/DllMain 和按名称、序号调用的 `createTSObject`，检查有效 ID、未知 ID 与单例对象。第二组调用先占用首选基址，验证目标重定位后仍可返回对象。
+
+```sh
+uv run python cases/turing_sdk.py
+uv run python scripts/build_fixtures.py
+uv run python cases/turing_sdk.py --occupy-with build/fixtures/leaf.dll
+```
+
+此用例在 Python 中补齐命中的 Windows CRT 和同步 API。时间查询由宿主时钟提供，虚拟时钟待实现。其余导入若被实际调用会带模块名、API 和 caller 报错。直接使用本机完整 System32 时，依赖 `kernel32.dll` 的延迟导入仍待支持。
+
 ## Python 入口
 
 ```python

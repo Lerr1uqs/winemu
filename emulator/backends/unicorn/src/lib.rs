@@ -237,6 +237,16 @@ impl Machine {
         Ok(self.uc.mem_protect(address, size, permissions)?)
     }
 
+    /// 读取当前 guest 页在 Unicorn 中生效的权限。
+    pub fn protection_at(&self, address: u64) -> Result<Option<Prot>, Error> {
+        Ok(self
+            .uc
+            .mem_regions()?
+            .into_iter()
+            .find(|region| (region.begin..=region.end).contains(&address))
+            .map(|region| Prot(region.perms)))
+    }
+
     /// 读取 guest 内存。
     pub fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
         Ok(self.uc.mem_read(address, bytes)?)
