@@ -2,11 +2,13 @@
 
 mod abi;
 mod command;
+mod init_once;
 mod loader;
 mod memory;
 mod process_info;
 mod scheduler;
 mod tls;
+mod token;
 mod windows;
 
 use std::{
@@ -93,6 +95,8 @@ pub enum Error {
     Deadlock,
     #[error("当前 Windows API 模型不支持直接系统调用，RIP={0:#x}")]
     Syscall(u64),
+    #[error("未建模 guest 中断 {vector:#x}，RIP={pc:#x}")]
+    Interrupt { vector: u32, pc: u64 },
     #[error("找不到 Windows API 跳板 {0:#x}")]
     UnknownTrap(u64),
 }
@@ -144,6 +148,10 @@ pub enum GuestEvent {
         code: u32,
     },
     ProcessExited(u32),
+    FastFail {
+        address: u64,
+        reason: u32,
+    },
     Output {
         stream: u32,
         data: Vec<u8>,
@@ -222,6 +230,8 @@ pub struct GuestRuntime {
     files: winemu_windows::files::Files,
     processes: winemu_windows::processes::Processes,
     desktop: winemu_windows::ui::DesktopSession,
+    local_allocations: BTreeSet<u64>,
+    once_owners: BTreeMap<u64, u32>,
     pending_command: Option<command::PendingCommand>,
     environment: BTreeMap<String, String>,
     command_line: [u64; 2],
@@ -265,6 +275,8 @@ impl GuestRuntime {
             files: winemu_windows::files::Files::default(),
             processes: winemu_windows::processes::Processes::default(),
             desktop: winemu_windows::ui::DesktopSession::default(),
+            local_allocations: BTreeSet::new(),
+            once_owners: BTreeMap::new(),
             pending_command: None,
             environment: BTreeMap::new(),
             command_line: [0; 2],
@@ -314,6 +326,11 @@ impl GuestRuntime {
 
     /// 从文件装载主映像或 DLL，同时自动查找其静态依赖。
     pub fn load_path(&mut self, path: &Path) -> Result<Module, Error> {
+        self.load_at(path, None)
+    }
+
+    /// 装载 PE 文件，允许调用方指定根映像的实际基址。
+    pub fn load_at(&mut self, path: &Path, base: Option<u64>) -> Result<Module, Error> {
         self.require_idle()?;
         let path = path.canonicalize().map_err(|source| Error::File {
             path: path.into(),
@@ -325,7 +342,7 @@ impl GuestRuntime {
             .ok_or(Error::Input("PE 文件名不是有效 Unicode"))?
             .to_owned();
         let bytes = loader::read_pe(&path)?;
-        let (module, pending) = self.load_image(&name, Some(path), &bytes)?;
+        let (module, pending) = self.load_image(&name, Some(path), &bytes, base)?;
         self.pending_attach.extend(pending);
         Ok(module)
     }
@@ -333,7 +350,7 @@ impl GuestRuntime {
     /// 从内存装载一个给定身份的 PE，依赖仍从显式目录查找。
     pub fn load(&mut self, name: &str, bytes: &[u8]) -> Result<Module, Error> {
         self.require_idle()?;
-        let (module, pending) = self.load_image(name, None, bytes)?;
+        let (module, pending) = self.load_image(name, None, bytes, None)?;
         self.pending_attach.extend(pending);
         Ok(module)
     }
@@ -344,6 +361,7 @@ impl GuestRuntime {
         name: &str,
         path: Option<PathBuf>,
         bytes: &[u8],
+        base: Option<u64>,
     ) -> Result<(Module, Vec<Module>), Error> {
         let mut dirs = self.dirs.clone();
         if let Some(parent) = path.as_deref().and_then(Path::parent) {
@@ -353,9 +371,12 @@ impl GuestRuntime {
             &mut self.cpu,
             &self.apis,
             &dirs,
-            name,
-            path,
-            Image::parse(bytes)?,
+            loader::LoadImage {
+                name,
+                path,
+                image: Image::parse(bytes)?,
+                base,
+            },
         )?;
         for dependency in pending.iter().filter(|dll| dll.base != module.base) {
             self.record(GuestEvent::ModuleLoaded(dependency.clone()));
@@ -718,6 +739,19 @@ impl GuestRuntime {
                 }
                 Stop::Budget(address) => return Err(Error::Budget(address)),
                 Stop::Syscall(address) => return Err(Error::Syscall(address)),
+                Stop::Interrupt { vector: 0x29, pc } => {
+                    // MSVC 的 fast-fail 通过 RCX 传递原因并立即终止当前 guest 进程。
+                    let reason = windows::dword(self.cpu.reg(Register::RCX)?);
+                    let code = 0xc000_0409;
+                    self.phase = Phase::Exited;
+                    self.record(GuestEvent::FastFail {
+                        address: pc,
+                        reason,
+                    });
+                    self.record(GuestEvent::ProcessExited(code));
+                    return Ok(Event::Exited(code));
+                }
+                Stop::Interrupt { vector, pc } => return Err(Error::Interrupt { vector, pc }),
             }
         }
     }

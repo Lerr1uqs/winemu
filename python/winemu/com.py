@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from ._winemu import WinEmuError
 
@@ -13,6 +13,39 @@ if TYPE_CHECKING:
     from . import CallContext, Emulator
 
 _IID_CLASS_FACTORY = UUID("00000001-0000-0000-c000-000000000046").bytes_le
+_IID_UNKNOWN = UUID("00000000-0000-0000-c000-000000000046").bytes_le
+
+
+class GuidProvider:
+    """用可重放命名空间生成当前 guest 的 COM GUID。"""
+
+    def __init__(self, emulator: Emulator, namespace: UUID):
+        """安装 GUID 创建和 UTF-16 格式化接口。"""
+        self._namespace = namespace
+        self._next = 0
+        for library in ("ole32.dll", "combase.dll"):
+            emulator.hook_api(library, "CoCreateGuid")(self._create)
+            emulator.hook_api(library, "StringFromGUID2")(self._format)
+
+    def _create(self, context: CallContext) -> int:
+        """按 COM 的结构布局回写一个可重放的 RFC 9562 GUID。"""
+        output = context.arg(0)
+        if not output:
+            return 0x80070057
+        guid = uuid5(self._namespace, str(self._next))
+        context.write(output, guid.bytes_le)
+        self._next += 1
+        return 0
+
+    def _format(self, context: CallContext) -> int:
+        """把 GUID 写成含括号和尾部 NUL 的 39 个 UTF-16 单元。"""
+        pointer, output, count = (context.arg(i) for i in range(3))
+        if not pointer or not output or not 39 <= count & 0xFFFFFFFF <= 0x7FFFFFFF:
+            return 0
+        guid = UUID(bytes_le=context.read(pointer, 16))
+        text = "{" + str(guid).upper() + "}\0"
+        context.write(output, text.encode("utf-16-le"))
+        return len(text)
 
 
 class ComServers:

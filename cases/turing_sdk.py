@@ -15,7 +15,7 @@ import time
 from typing import Literal, TypeAlias
 from uuid import UUID
 
-from winemu import CallContext, Emulator, Module, WinEmuError
+from winemu import CallContext, Emulator, EventLogEntry, Module, Service, WinEmuError
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DLL = ROOT / "assets" / "TestcaseCtfTuringSDK.dll"
@@ -39,6 +39,16 @@ DEVICE_STATUS_APIS = frozenset((
     "user32.dll!EnumDisplayDevicesW",
     "user32.dll!GetKeyboardLayoutList",
     "iphlpapi.dll!GetAdaptersAddresses",
+    "advapi32.dll!ReadEventLogW",
+    "advapi32.dll!EnumServicesStatusExW",
+    "advapi32.dll!GetTokenInformation",
+    "setupapi.dll!SetupDiGetDevicePropertyW",
+    "winemu.dxgi.dll!_desc",
+    "crypt32.dll!CryptQueryObject",
+    "crypt32.dll!CryptMsgGetParam",
+    "wintrust.dll!WinVerifyTrust",
+    "wintrust.dll!CryptCATAdminCalcHashFromFileHandle",
+    "wintrust.dll!CryptCATAdminEnumCatalogFromHash",
 ))
 
 
@@ -62,6 +72,7 @@ class ItemResult:
     missing: str | None = None
     error: str | None = None
     dropped_events: int = 0
+    fast_fail_reason: int | None = None
 
 
 def install_host_timers(emu: Emulator) -> None:
@@ -406,20 +417,34 @@ def item_functions(emu: Emulator, module: Module) -> dict[int, tuple[int, int]]:
     return items
 
 
-def prepare(dll: Path, imports: Iterable[Import], occupant: Path | None) -> tuple[Emulator, Module]:
+def prepare(
+    dll: Path, imports: Iterable[Import], occupant: Path | None, system32: Path | None = None, base: int | None = None,
+) -> tuple[Emulator, Module]:
     """装载一个独立的测试进程，注册明确范围内的 Win32 语义。"""
     emu = Emulator(command_line=r"C:\winemu\fixture.exe")
     emu.configure_volume("C:", 64 * 1024 * 1024)
     emu.enable_wmi_inventory()
     emu.enable_tpm_inventory()
+    emu.enable_setupapi_inventory()
+    emu.enable_dxgi_inventory()
+    emu.enable_deterministic_guids(UUID("06bd0ed0-f713-4da1-95ac-9fbe45a1908f"))
+    emu.configure_event_log("System", [EventLogEntry(
+        source="WinEmu", event_id=1, timestamp=1704067200, strings=("Virtual test environment",),
+    )])
+    emu.configure_services([Service("WinEmuFixture", "WinEmu Fixture Service", r"C:\winemu\fixture-service.exe")])
+    emu.configure_certificate_store("ROOT", ())
+    emu.mount_file(r"C:\winemu" + "\\" + dll.name, dll.read_bytes())
     if occupant:
+        emu.mount_file(r"C:\winemu" + "\\" + occupant.name, occupant.read_bytes())
         emu.load(occupant)
+    if system32 is not None:
+        emu.enable_native_pointer_codec(system32 / "ntdll.dll")
     install_host_timers(emu)
     install_crt_environment(emu, dll)
     install_crt_synchronization(emu)
     install_binary_encoding(emu)
     register_unreached_imports(emu, imports)
-    return emu, emu.load(dll, initialize=False)
+    return emu, emu.load(dll, initialize=False, base=base)
 
 
 def audit_item(emu: Emulator, item: int, entry: tuple[int, int]) -> ItemResult:
@@ -441,6 +466,7 @@ def audit_item(emu: Emulator, item: int, entry: tuple[int, int]) -> ItemResult:
     events, dropped = emu.take_events()
     apis = list(dict.fromkeys(event.name for event in events if event.kind == "api" and event.name))
     device_results: dict[str, list[int]] = {}
+    fast_fail = next((event.value for event in events if event.kind == "fast_fail"), None)
     for event in events:
         if event.name is None or event.value is None:
             continue
@@ -449,18 +475,20 @@ def audit_item(emu: Emulator, item: int, entry: tuple[int, int]) -> ItemResult:
             device_results.setdefault(event.name, []).append(event.value)
     return ItemResult(
         item=item, status=status, apis=apis, device_api_results=device_results,
-        missing=missing, error=error, dropped_events=dropped,
+        missing=missing, error=error, dropped_events=dropped, fast_fail_reason=fast_fail,
     )
 
 
-def audit_items(dll: Path, imports: tuple[Import, ...], occupant: Path | None) -> list[ItemResult]:
+def audit_items(
+    dll: Path, imports: tuple[Import, ...], occupant: Path | None, system32: Path | None = None, base: int | None = None,
+) -> list[ItemResult]:
     """遍历实际注册的全部 item，在单项失败后用新进程继续验收。"""
-    initial, reference = prepare(dll, imports, occupant)
+    initial, reference = prepare(dll, imports, occupant, system32, base)
     initial.initialize()
     identifiers = sorted(item_functions(initial, reference))
     results = []
     for item in identifiers:
-        emu, module = prepare(dll, imports, occupant)
+        emu, module = prepare(dll, imports, occupant, system32, base)
         emu.initialize()
         result = audit_item(emu, item, item_functions(emu, module)[item])
         results.append(result)
@@ -468,7 +496,7 @@ def audit_items(dll: Path, imports: tuple[Import, ...], occupant: Path | None) -
     return results
 
 
-def print_summary(results: list[ItemResult], report: Path | None) -> None:
+def print_summary(results: list[ItemResult], report: Path | None, *, native_pointer_codec: bool) -> None:
     """汇总首个未实现的 API，另存可重复比对的验收结果。"""
     counts = Counter(item.status for item in results)
     missing = Counter(item.missing for item in results if item.missing is not None)
@@ -481,6 +509,7 @@ def print_summary(results: list[ItemResult], report: Path | None) -> None:
         report.write_text(json.dumps({
             "total_items": len(results),
             "returned_validation": "callback ABI",
+            "native_pointer_codec": native_pointer_codec,
             "counts": counts,
             "first_missing_apis": missing,
             "items": [asdict(item) for item in results],
@@ -493,16 +522,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dll", type=Path, default=DEFAULT_DLL)
     parser.add_argument("--occupy-with", type=Path, help="先加载该 DLL，以验证测试库的重定位")
+    parser.add_argument("--base", type=lambda value: int(value, 0), help="显式指定测试库的装载基址")
     parser.add_argument("--items", action="store_true", help="逐项审计 DLL 注册的全部 item")
     parser.add_argument("--report", type=Path, help="将 --items 的审计结果写成 JSON")
+    parser.add_argument("--system32", type=Path, help="从授权目录装载原生 ntdll 支持指针编解码")
     args = parser.parse_args()
     imports = tuple(pe_imports(args.dll))
     if args.items:
-        print_summary(audit_items(args.dll, imports, args.occupy_with), args.report)
+        print_summary(
+            audit_items(args.dll, imports, args.occupy_with, args.system32, args.base), args.report,
+            native_pointer_codec=args.system32 is not None,
+        )
         return
     if args.report is not None:
         parser.error("--report 需要与 --items 一起使用")
-    emu, module = prepare(args.dll, imports, args.occupy_with)
+    emu, module = prepare(args.dll, imports, args.occupy_with, args.system32, args.base)
     with emu.trace(module.base, module.base + module.size, limit=200_000) as trace:
         emu.initialize()
         print(f"{module.name}  base={module.base:#x}  TLS 和 DllMain 初始化成功")

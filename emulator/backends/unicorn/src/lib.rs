@@ -26,6 +26,7 @@ pub enum Stop {
     Breakpoint(u64),
     Budget(u64),
     Syscall(u64),
+    Interrupt { vector: u32, pc: u64 },
     Timeslice,
 }
 
@@ -132,6 +133,11 @@ impl Machine {
                 let _ = uc.emu_stop();
             })?;
         }
+        uc.add_intr_hook(|uc, vector| {
+            let pc = uc.reg_read(Register::RIP).unwrap_or(0);
+            uc.get_data_mut().stop = Some(Stop::Interrupt { vector, pc });
+            let _ = uc.emu_stop();
+        })?;
         Ok(Self { uc, initial })
     }
 

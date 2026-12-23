@@ -10,14 +10,17 @@ from struct import pack, unpack
 from typing import TYPE_CHECKING, TypeAlias
 from uuid import UUID
 
+from ._abi import read_wide_chars as _wide_string
 from ._winemu import WinEmuError
+from .com import _IID_UNKNOWN
+from .display import virtual_adapter
+from .setupapi import VIRTUAL_DISK_NAME
 
 if TYPE_CHECKING:
     from . import ApiHook, CallContext, Emulator
     from .com import ComServers
 
 _CLSID_LOCATOR = UUID("4590f811-1d3a-11d0-891f-00aa004b2e24")
-_IID_UNKNOWN = UUID("00000000-0000-0000-c000-000000000046").bytes_le
 _WQL = re.compile(
     r"\s*SELECT\s+(\*|\w+(?:\s*,\s*\w+)*)\s+FROM\s+(\w+)"
     r"(?:\s+WHERE\s+(\w+)\s*=\s*([0-9]{1,10}))?\s*",
@@ -49,7 +52,7 @@ _VIRTUAL_DEVICES: dict[str, _Row] = {
     },
     "win32_systemenclosure": {"manufacturer": "WinEmu", "serialnumber": "WINEMU-ENCLOSURE-0"},
     "win32_diskdrive": {
-        "index": (_CimType.UINT32, 0), "model": "WinEmu Virtual Disk", "serialnumber": "WINEMU-DISK-0",
+        "index": (_CimType.UINT32, 0), "model": VIRTUAL_DISK_NAME, "serialnumber": "WINEMU-DISK-0",
     },
 }
 
@@ -78,17 +81,6 @@ class _Object:
     consumed: bool = False
     forward_only: bool = False
     proxy_settings: tuple[int, int] = (3, 2)
-
-
-def _wide_string(context: CallContext, pointer: int) -> bytes:
-    """从 LPCWSTR 读取一个以 NUL 结束的 UTF-16LE 字符串。"""
-    data = bytearray()
-    for offset in range(0, 65536, 2):
-        unit = context.read(pointer + offset, 2)
-        if unit == b"\0\0":
-            return bytes(data)
-        data.extend(unit)
-    raise WinEmuError("OLE 字符串缺少终止字符")
 
 
 def _bstr(context: CallContext, pointer: int) -> str:
@@ -386,6 +378,12 @@ class WmiInventory:
                 "manufacturer": "WinEmu", "serialnumber": "WINEMU-MEMORY-0", "partnumber": "WINEMU-RAM",
                 "capacity": (_CimType.UINT64, capacity),
             }
+        if classname == "win32_videocontroller":
+            adapter = virtual_adapter(emu, context)
+            if adapter is None:
+                return None
+            description, device_id = (field.decode("utf-16-le").rstrip("\0") for field in adapter)
+            return {"description": description, "pnpdeviceid": device_id, "adapterram": (_CimType.UINT32, 0)}
         return _VIRTUAL_DEVICES.get(classname)
 
     def _reset(self, context: CallContext) -> int:

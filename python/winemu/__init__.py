@@ -10,7 +10,13 @@ from typing import Literal, TypeAlias
 from uuid import UUID
 
 from ._winemu import EventRecord, Instruction, Module, NativeRuntime, StopKind, WinEmuError
-from .com import ComServers
+from .certificates import Certificates
+from .com import ComServers, GuidProvider
+from .dxgi import DxgiInventory
+from .eventlog import EventLogEntry, EventLogs
+from .pointer_codec import install_native_pointer_codec
+from .services import Service, ServiceManager
+from .setupapi import SetupDevices
 from .tpm import TpmInventory
 from .wmi import WmiInventory
 
@@ -208,6 +214,12 @@ class Emulator:
         self._apis: list[ApiHook] = []
         self._command: Callable[[CommandRequest], CommandResult] | None = None
         self._com: ComServers | None = None
+        self._certificates: Certificates | None = None
+        self._dxgi: DxgiInventory | None = None
+        self._event_logs: EventLogs | None = None
+        self._guids: GuidProvider | None = None
+        self._services: ServiceManager | None = None
+        self._setup_devices: SetupDevices | None = None
         self._tpm: TpmInventory | None = None
         self._wmi: WmiInventory | None = None
         self._breakpoints: dict[int, BreakHook] = {}
@@ -232,9 +244,11 @@ class Emulator:
         """当前已装载的 PE 模块，包括自动解析的真实 DLL。"""
         return self._native.modules()
 
-    def load(self, path: PathArg, *, initialize: bool = True, budget: int = DEFAULT_BUDGET) -> Module:
-        """装载主 EXE 或 DLL，自动发现依赖并按依赖顺序初始化。"""
-        module = self._native.load(Path(path))
+    def load(
+        self, path: PathArg, *, initialize: bool = True, budget: int = DEFAULT_BUDGET, base: int | None = None,
+    ) -> Module:
+        """装载主 EXE 或 DLL，并可为根映像显式指定 64 KiB 对齐基址。"""
+        module = self._native.load(Path(path), base)
         if initialize:
             self.initialize(budget=budget)
         return module
@@ -286,6 +300,56 @@ class Emulator:
         """装载 DLL 前启用 WinEmu 虚拟 TPM 2.0 的只读设备清单。"""
         if self._tpm is None:
             self._tpm = TpmInventory(self)
+
+    def configure_event_log(self, channel: str, records: Iterable[EventLogEntry]) -> None:
+        """为本地虚拟事件日志配置一个通道及其记录。"""
+        if self._event_logs is None:
+            self._event_logs = EventLogs(self)
+        self._event_logs.configure(channel, records)
+
+    def configure_services(self, services: Iterable[Service]) -> None:
+        """安装当前 guest 的服务清单和只读服务控制管理器。"""
+        if self._services is None:
+            self._services = ServiceManager(self)
+        self._services.configure(services)
+
+    def configure_certificate_store(self, name: str, certificates: Iterable[bytes]) -> None:
+        """配置脱离宿主的 guest 证书存储，内容使用 DER 编码。"""
+        self._certificate_environment().configure(name, certificates)
+
+    def configure_authenticode_verifier(self, verifier: PathArg) -> None:
+        """提供验证真实 Authenticode 签名的 osslsigncode 路径。"""
+        self._certificate_environment().trust.configure(verifier)
+
+    def configure_catalogs(self, members: Mapping[bytes, Iterable[str]]) -> None:
+        """配置虚拟证书目录的成员摘要及对应的 guest 路径。"""
+        self._certificate_environment().catalogs.configure(members)
+
+    def _certificate_environment(self) -> Certificates:
+        """让存储、签名与目录操作共用同一份 guest 环境。"""
+        if self._certificates is None:
+            self._certificates = Certificates(self)
+        return self._certificates
+
+    def enable_setupapi_inventory(self) -> None:
+        """通过 Win32 SetupAPI 公开虚拟磁盘设备和设备接口。"""
+        if self._setup_devices is None:
+            self._setup_devices = SetupDevices(self)
+
+    def enable_dxgi_inventory(self) -> None:
+        """通过 DXGI 工厂公开与 User32 共用的只读虚拟适配器清单。"""
+        if self._dxgi is None:
+            self._dxgi = DxgiInventory(self)
+
+    def enable_native_pointer_codec(self, ntdll: PathArg) -> None:
+        """在装载调用方前，从所给 ntdll 路径配置原生指针编解码。"""
+        install_native_pointer_codec(self, ntdll)
+
+    def enable_deterministic_guids(self, namespace: UUID) -> None:
+        """在当前 guest 中启用依命名空间重放的 COM GUID 序列。"""
+        if self._guids is not None:
+            raise ValueError("当前 guest 已经启用确定性 GUID")
+        self._guids = GuidProvider(self, namespace)
 
     def intercept_commands(
         self, callback: Callable[[CommandRequest], CommandResult],
@@ -406,6 +470,6 @@ class Emulator:
 
 
 __all__ = [
-    "CallContext", "CommandRequest", "CommandResult", "Emulator", "EventRecord", "Hive", "Instruction", "Interceptor", "Module",
-    "ProcessExited", "Protection", "RegistryType", "Trace", "WinEmuError",
+    "CallContext", "CommandRequest", "CommandResult", "Emulator", "EventLogEntry", "EventRecord", "Hive", "Instruction",
+    "Interceptor", "Module", "ProcessExited", "Protection", "RegistryType", "Service", "Trace", "WinEmuError",
 ]

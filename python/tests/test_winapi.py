@@ -8,7 +8,7 @@ from struct import pack, unpack
 
 import pytest
 
-from winemu import CallContext, Emulator, Hive, Protection, WinEmuError
+from winemu import CallContext, Emulator, Hive, ProcessExited, Protection, WinEmuError
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -290,6 +290,58 @@ def test_executes_provided_system_dll(pe_images: Path) -> None:
         assert emu.run(exe) == 6
     assert len(trace.instructions) == 1
     assert trace.dropped > 0
+
+
+def test_init_once_parks_worker_and_retries_failed_owner(pe_images: Path) -> None:
+    """[TEST] 通过真实 x64 EXE 验证同步等待、失败重试与完成值共享。"""
+    emu = Emulator()
+    module = emu.load(pe_images / "init_once.exe")
+    assert emu.run(module) == 0
+
+
+def test_explicit_pe_base_relocates_without_extra_module(pe_images: Path) -> None:
+    """[TEST] 显式基址触发 DIR64 重定位，加载前验证对齐。"""
+    emu = Emulator()
+    with pytest.raises(ValueError, match="64 KiB"):
+        emu.load(pe_images / "leaf.dll", base=0x230000001)
+    assert not emu.modules
+    leaf = emu.load(pe_images / "leaf.dll", base=0x230000000)
+    assert leaf.base == 0x230000000 and len(emu.modules) == 1
+    assert emu.call(emu.resolve(leaf, 7), 9) == 16
+
+
+def test_fast_fail_exits_guest_with_original_reason() -> None:
+    """[TEST] 处理 MSVC INT 29h 并记录失败原因及实际退出码。"""
+    emu = Emulator()
+    feature = emu.resolve("kernel32.dll", "IsProcessorFeaturePresent")
+    assert emu.call(feature, 23) == 1
+    address = emu.allocate(16)
+    emu.write(address, b"\xb9\x07\x00\x00\x00\xcd\x29\xc3")  # mov ecx, 7; int 29h; ret
+    emu.protect(address, 4096, Protection.READ_EXECUTE)
+    with pytest.raises(ProcessExited):
+        emu.call(address)
+    events, dropped = emu.take_events()
+    assert dropped == 0
+    assert [(event.kind, event.value) for event in events[-2:]] == [
+        ("fast_fail", 7), ("process_exited", 0xC0000409),
+    ]
+
+
+def test_native_pointer_codec_round_trip() -> None:
+    """[TEST] 原生 ntdll 在独立 guest 中保持每个指针的编解码往返。"""
+    directory = os.environ.get("WINEMU_SYSTEM32")
+    if not directory:
+        pytest.skip("需要通过 WINEMU_SYSTEM32 提供 Windows 系统库")
+    emu = Emulator()
+    emu.enable_native_pointer_codec(Path(directory) / "ntdll.dll")
+    encode = emu.resolve("kernel32.dll", "EncodePointer")
+    decode = emu.resolve("kernelbase.dll", "DecodePointer")
+    pointer = emu.allocate(16)
+    encoded = emu.call(encode, pointer)
+    assert emu.call(encode, pointer) == encoded
+    assert emu.call(decode, encoded) == pointer
+    assert emu.call(decode, emu.call(encode, 0)) == 0
+    assert not emu.modules
 
 
 def test_nested_guest_call_from_dll_attach_breakpoint(pe_images: Path) -> None:

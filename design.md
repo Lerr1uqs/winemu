@@ -30,6 +30,16 @@ WinEmu 将 PE 装载、机器执行和 Windows 进程模型分成独立的 Rust 
 - `FirmwareTable::query(provider, id)` 解析 RSMB provider 和唯一的表 ID。`GuestRuntime` 根据调用方地址和容量决定返回长度或写入 `RawSMBIOSData`。表包含虚拟 BIOS 和表尾记录。
 - `Emulator.enable_tpm_inventory()` 发布当前进程的 TBS 句柄。提交时验证 TBS 参数及大端 TPM 头，固定属性按 TPM property ID 分页。`Tbsip_Submit_Command` 分别报告传输错误与测试设备返回的 TPM 错误码。
 
+### Local services and certificates
+
+- 本地事件日志把 `EventLogEntry` 序列化成包含尾部长度的 `EVENTLOGRECORD`。日志句柄持有自己的读取快照和游标，缓冲区中只写入完整记录。SCM 使用 `Service` 行作为只读数据库，按类型、状态、容量和 resume handle 分页。枚举行、配置结构和字符串共用调用者缓冲区。
+- `Processes` 把主令牌放进现有句柄表，由 `CloseHandle` 释放。`GetTokenInformation` 把用户 SID 写到调用者缓冲区，转换后的 Unicode SID 通过局部分配器返回。
+- SetupAPI 用信息集绑定磁盘设备和接口，查询结果使用 Win64 的设备结构及 `DEVPROPKEY`。DXGI 的 COM 对象读取同一份 User32 虚拟显示适配器描述。
+- `CryptQueryObject` 使用 guest VFS 与 ASN.1 库获取真正的 PKCS#7 字节，按原始签名者和证书序列化 CryptoAPI 数据。`WinVerifyTrust` 使用 guest 的 `ROOT` 存储及显式配置的离线验证器，状态句柄由调用方关闭。
+- `CryptCATAdmin` 在 guest 文件句柄上计算 Authenticode 成员摘要，保持文件游标，并枚举脚本配置的本地目录索引。
+- `InitOnceBeginInitialize` 将竞争线程停在 API 入口，发布完成状态后恢复这些线程。同步初始化失败会重置对象，由可运行线程重新接手。
+- 指针编解码用单独的 `GuestRuntime` 执行系统库导出。宿主组件只为该实例生成进程 cookie，正常的应用 PE 导入图由原有装载器维护。
+
 ### Verification
 
 `scripts/full_test.py` 走正常 PyO3 安装及 Rust workspace 测试路径。C fixture 由 Clang 和 LLD 现场编译。组合用例验证冲突基址、按序号和转发导入、嵌套 DllMain、每线程静态 TLS、注册表缓冲区重试、文件游标、页保护和多线程退出。在 API hook 中嵌套调用原生分配函数，断言外层寄存器、栈参数和返回后的内存。可选系统库用例通过真实 Windows `ntdll.dll` 的导出执行机器码。

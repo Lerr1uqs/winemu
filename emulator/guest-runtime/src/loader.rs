@@ -45,6 +45,14 @@ pub(crate) struct Modules {
     pub(crate) main: Option<u64>,
 }
 
+/// 装载调用方指定的根模块，依赖仍按默认地址布局处理。
+pub(crate) struct LoadImage<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) image: Image,
+    pub(crate) base: Option<u64>,
+}
+
 /// 规范化 Windows 模块名，保持符号名原始大小写。
 pub(crate) fn module_name(name: &str) -> String {
     let mut base = name
@@ -115,13 +123,11 @@ impl Modules {
         cpu: &mut Machine,
         apis: &ApiRegistry,
         paths: &[PathBuf],
-        name: &str,
-        path: Option<PathBuf>,
-        image: Image,
+        input: LoadImage<'_>,
     ) -> Result<(Module, Vec<Module>), Error> {
         let mut plan = LoadPlan::new(self, apis, paths);
-        let root = module_name(name);
-        let module = plan.stage(root.clone(), path, image)?;
+        let root = module_name(input.name);
+        let module = plan.stage(root.clone(), input.path, input.image, input.base)?;
         plan.link()?;
         let mut order = Vec::new();
         plan.visit(&root, &mut BTreeSet::new(), &mut order);
@@ -173,6 +179,7 @@ impl<'a> LoadPlan<'a> {
         name: String,
         path: Option<PathBuf>,
         image: Image,
+        requested_base: Option<u64>,
     ) -> Result<Module, Error> {
         if name.is_empty() {
             return Err(Error::Input("模块名不能为空"));
@@ -182,7 +189,7 @@ impl<'a> LoadPlan<'a> {
         {
             return Err(Error::DuplicateModule(name));
         }
-        let base = self.place(&image)?;
+        let base = self.place(&image, requested_base)?;
         let module = Module {
             name: name.clone(),
             base,
@@ -205,7 +212,7 @@ impl<'a> LoadPlan<'a> {
     }
 
     /// 优先选 ImageBase，冲突时在固定区间按 Windows 64 KiB 粒度分配。
-    fn place(&self, image: &Image) -> Result<u64, Error> {
+    fn place(&self, image: &Image, requested_base: Option<u64>) -> Result<u64, Error> {
         let size = u64::from(image.size);
         let preferred = image.preferred_base;
         let modules = self
@@ -219,6 +226,22 @@ impl<'a> LoadPlan<'a> {
                 .clone()
                 .find(|other| base < other.base + u64::from(other.size) && other.base < base + size)
         };
+        if let Some(base) = requested_base {
+            if !(MIN_IMAGE_ADDRESS..=TRAP_BASE - size).contains(&base)
+                || base % IMAGE_ALIGNMENT != 0
+            {
+                return Err(Error::Input(
+                    "显式 PE 基址必须在用户态映像区内并按 64 KiB 对齐",
+                ));
+            }
+            if overlaps(base).is_some() {
+                return Err(Error::AddressSpace);
+            }
+            if base != preferred && image.relocations.is_none() {
+                return Err(Error::CannotRelocate(preferred));
+            }
+            return Ok(base);
+        }
         if (MIN_IMAGE_ADDRESS..=TRAP_BASE - size).contains(&preferred)
             && preferred % IMAGE_ALIGNMENT == 0
             && overlaps(preferred).is_none()
@@ -312,7 +335,7 @@ impl<'a> LoadPlan<'a> {
                     if !image.is_dll {
                         return Err(Error::Input("依赖文件没有 PE DLL 标志"));
                     }
-                    self.stage(name.clone(), Some(path), image)?;
+                    self.stage(name.clone(), Some(path), image, None)?;
                 }
             }
             let image = self

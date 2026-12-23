@@ -3,6 +3,9 @@ name = "winemu"
 version = "0.1.0"
 description = "用 Python 补环境的 Windows x64 PE 模拟器"
 requires-python = ">=3.11"
+dependencies = [
+    "asn1crypto>=1.5.1,<2",
+]
 
 [build-system]
 requires = ["maturin>=1.9,<2"]

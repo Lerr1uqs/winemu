@@ -29,6 +29,7 @@ pub struct ProcessInformation {
 enum Handle {
     Process(u32),
     CurrentProcess(u32),
+    Token(u32),
     Snapshot(Box<Snapshot>),
     Thread(u32),
     Pipe {
@@ -119,6 +120,20 @@ impl Processes {
         }
         match self.handles.get(&handle)? {
             Handle::CurrentProcess(access) => Some(*access),
+            _ => None,
+        }
+    }
+
+    /// 为当前 guest 的主令牌分配携带查询权限的句柄。
+    pub fn open_token(&mut self, access: u32) -> u64 {
+        self.insert(Handle::Token(access))
+    }
+
+    /// 检查句柄是否属于 guest 主令牌，并返回它允许的访问。
+    #[must_use]
+    pub fn token_access(&self, handle: u64) -> Option<u32> {
+        match self.handles.get(&handle)? {
+            Handle::Token(access) => Some(*access),
             _ => None,
         }
     }
@@ -244,6 +259,7 @@ impl Processes {
                 Handle::Process(_)
                 | Handle::Thread(_)
                 | Handle::CurrentProcess(_)
+                | Handle::Token(_)
                 | Handle::Snapshot(_),
             ) => true,
             None => false,

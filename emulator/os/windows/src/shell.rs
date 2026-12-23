@@ -97,3 +97,34 @@ pub fn combine_path(directory: Option<&str>, filename: Option<&str>) -> Option<S
         components.join("\\")
     ))
 }
+
+/// 返回移除最后一段后的 Windows 路径，保留盘符和 UNC 根。
+#[must_use]
+pub fn remove_file_spec(path: &str) -> Option<&str> {
+    let drive_root = |value: &str| {
+        let bytes = value.as_bytes();
+        if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':') {
+            2 + usize::from(bytes.get(2) == Some(&b'\\'))
+        } else {
+            0
+        }
+    };
+    let unc_root = |rest: &str, prefix: usize| {
+        rest.match_indices('\\')
+            .nth(1)
+            .map_or(path.len(), |(offset, _)| offset + prefix)
+    };
+    let root = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        unc_root(rest, 8)
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        4 + drive_root(rest)
+    } else if let Some(rest) = path.strip_prefix(r"\\") {
+        unc_root(rest, 2)
+    } else {
+        drive_root(path).max(usize::from(path.starts_with('\\')))
+    };
+    let end = path[root..]
+        .rfind('\\')
+        .map_or(root, |offset| offset + root);
+    (end < path.len()).then_some(&path[..end])
+}

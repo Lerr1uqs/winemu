@@ -119,7 +119,19 @@ emu.enable_tpm_inventory()
 - `EnumDisplayDevicesW` 提供虚拟显示适配器和显示器，`GetKeyboardLayoutList` 提供预装的 en-US 输入区域。
 - 本地桌面提供只读句柄、线程桌面查询和名称回读，用 `CloseDesktop` 释放应用打开的句柄。
 - `GetAdaptersAddresses` 枚举 WinEmu 的 IPv4 回环设备，按标志提供地址和前缀链表。
-- `cases/turing_sdk.py --items --report build/turing-items.json` 逐项执行资产中的原生回调，记录缺少的 API、设备 API 返回值及 TPM 指令状态。`returned` 表示原生回调按 ABI 返回，业务结果需要单独验证。
+- `enable_setupapi_inventory()` 提供虚拟磁盘接口和设备属性。`enable_dxgi_inventory()` 用同一份 User32 显示模型提供 DXGI 工厂和适配器描述。
+- `configure_event_log()` 和 `configure_services()` 从脚本配置本地事件及服务。Win32 事件句柄保留独立读位置，服务管理器支持状态枚举和配置查询。内置进程令牌提供当前虚拟账户的 SID 和提权状态。
+- `enable_deterministic_guids()` 为该虚拟机设置可重放 GUID 命名空间。`enable_native_pointer_codec()` 从显式传入的 Windows `ntdll.dll` 路径调用原生指针编解码。编码值使用独立 guest 的进程 cookie。
+- `configure_certificate_store()` 管理 guest 证书存储。内嵌 PKCS#7 解析只读取 guest 文件，签名解析结果来自实际数据。`configure_authenticode_verifier()` 可配置 `osslsigncode` 对实际 PE 文件做离线验证，信任锚来自 `ROOT` 存储。
+- `configure_catalogs()` 可配置虚拟证书目录成员。旧版 WinTrust 目录 API 对真实 guest 文件计算成员摘要，按本地索引查找目录路径。
+
+```bash
+uv run python cases/turing_sdk.py --items --system32 /path/to/System32 --report build/turing-items.json
+```
+
+脚本执行 DLL 注册的全部回调。`--system32` 只为该用例加载 `ntdll.dll` 的指针编解码能力。报告包含首个缺失 API、相关返回值和 TPM 指令状态。`returned` 表示回调按 ABI 返回，业务结果需要查看具体查询和协议返回值。
+
+用 `--base 0x200000000` 在相同 DLL 图中验证重定位。`--occupy-with` 会额外加载一个 DLL，用于验证冲突地址及多模块场景。进程触发 fast-fail 时，报告保留 guest 的原始失败原因。
 
 ## 支持范围
 

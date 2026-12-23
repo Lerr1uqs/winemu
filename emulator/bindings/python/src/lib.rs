@@ -141,8 +141,12 @@ impl PyRuntime {
     }
 
     /// 从文件装载 EXE 或 DLL。
-    fn load(&mut self, path: PathBuf) -> PyResult<PyImage> {
-        self.0.load_path(&path).map(PyImage::from).map_err(project)
+    #[pyo3(signature = (path, base=None))]
+    fn load(&mut self, path: PathBuf, base: Option<u64>) -> PyResult<PyImage> {
+        self.0
+            .load_at(&path, base)
+            .map(PyImage::from)
+            .map_err(project)
     }
 
     /// 枚举真实 PE 模块。
@@ -254,6 +258,9 @@ impl PyRuntime {
                     }
                     GuestEvent::ProcessExited(code) => {
                         ("process_exited", None, None, Some(u64::from(code)))
+                    }
+                    GuestEvent::FastFail { address, reason } => {
+                        ("fast_fail", Some(address), None, Some(u64::from(reason)))
                     }
                     GuestEvent::Output {
                         stream,

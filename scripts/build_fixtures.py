@@ -24,7 +24,7 @@ def build(output: Path) -> None:
     for name in ("kernel32", "advapi32", "shim", "ntdll", "ole32", "oleaut32"):
         run(dlltool, "-m", "i386:x86-64", "-d", str(FIXTURES / f"{name}.def"), "-l", f"{name}.lib")
 
-    for name in ("leaf", "bridge", "dynamic", "tls_fixture", "main", "native_system", "commands", "com_server", "wmi"):
+    for name in ("leaf", "bridge", "dynamic", "tls_fixture", "main", "native_system", "commands", "com_server", "wmi", "init_once"):
         run(
             clang, "--target=x86_64-pc-windows-msvc", "-O2", "-ffreestanding",
             "-fno-stack-protector", "-c", str(FIXTURES / f"{name}.c"), "-o", f"{name}.obj",
@@ -49,6 +49,8 @@ def build(output: Path) -> None:
         "/out:com_server.dll", "com_server.obj")
     run(link, "/nologo", "/nodefaultlib", "/subsystem:console", "/entry:entry",
         "/out:wmi.exe", "wmi.obj", "ole32.lib", "oleaut32.lib")
+    run(link, "/nologo", "/nodefaultlib", "/subsystem:console", "/entry:entry",
+        "/out:init_once.exe", "init_once.obj", "kernel32.lib")
 
 
 if __name__ == "__main__":

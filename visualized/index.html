@@ -104,6 +104,18 @@
 </details>
 
 <details>
+  <summary>本地服务和证书</summary>
+  <section>
+    <dl>
+      <dt>事件与服务</dt><dd>配置写入 guest 日志通道和服务清单。Win32 句柄保留各自的游标、权限和生命周期。</dd>
+      <dt>设备接口</dt><dd>SetupAPI 提供虚拟盘的设备信息集，DXGI 的 COM 工厂从 User32 读取虚拟适配器。</dd>
+      <dt>证书与签名</dt><dd>CryptoAPI 读取原始 PKCS#7 DER 或 PE 内嵌签名，发布证书存储、签名者信息和消息句柄。文件信任由配置的 guest 根证书和离线校验器决定。</dd>
+      <dt>系统组件</dt><dd>Win32 指针编码和解码执行用户提供的 <code>ntdll.dll</code> 导出。</dd>
+    </dl>
+  </section>
+</details>
+
+<details>
   <summary>观测和测试</summary>
   <section>
     <dl>

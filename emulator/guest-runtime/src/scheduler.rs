@@ -16,6 +16,7 @@ enum State {
     Ready(CpuState),
     Suspended(CpuState),
     Waiting(CpuState, Wait),
+    Parked(CpuState, u64),
     Exited(u32),
 }
 
@@ -175,6 +176,28 @@ impl Scheduler {
             None => State::Ready(context),
         };
         self.select(cpu)
+    }
+
+    /// 保留当前 API 入口，等待一次性初始化对象发生状态变更。
+    pub(crate) fn park(&mut self, cpu: &mut Machine, object: u64) -> Result<(), Error> {
+        let context = cpu.snapshot()?;
+        self.threads.get_mut(&self.current).expect("当前线程").state =
+            State::Parked(context, object);
+        self.select(cpu)
+    }
+
+    /// 让等待该对象的线程重新进入其 API 入口。
+    pub(crate) fn wake(&mut self, object: u64) {
+        for thread in self.threads.values_mut() {
+            if matches!(thread.state, State::Parked(_, target) if target == object) {
+                let State::Parked(context, _) =
+                    std::mem::replace(&mut thread.state, State::Inactive)
+                else {
+                    unreachable!("已验证等待对象")
+                };
+                thread.state = State::Ready(context);
+            }
+        }
     }
 
     /// 标记工作线程退出并唤醒可继续执行的线程。

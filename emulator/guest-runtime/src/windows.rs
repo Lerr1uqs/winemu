@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use winemu_windows::{
     firmware::FirmwareTable,
     network::AdapterInventory,
-    shell::{Folder, combine_path},
+    shell::{Folder, combine_path, remove_file_spec},
     system::{MemoryStatus, SystemInfo, SystemInfoArgs, TimeZoneInformation},
     ui::{DisplayDevice, KEYBOARD_LAYOUT, THREAD_DESKTOP},
 };
@@ -67,7 +67,10 @@ impl ApiRegistry {
             }
         }
         for library in ["advapi32.dll", "kernelbase.dll"] {
-            for &(name, builtin) in Builtin::REGISTRY_EXPORTS {
+            for &(name, builtin) in Builtin::REGISTRY_EXPORTS
+                .iter()
+                .chain(Builtin::TOKEN_EXPORTS)
+            {
                 registry.register(library, Symbol::Name(name.into()), Route::Builtin(builtin))?;
             }
         }
@@ -333,8 +336,17 @@ impl GuestRuntime {
             Builtin::CurrentProcess => u64::MAX,
             Builtin::KnownFolder | Builtin::LegacyFolder(_) => self.shell_folder(api)?,
             Builtin::ShellCombine(wide) => self.shell_combine(wide)?,
+            Builtin::ShellRemoveFileSpec(wide) => self.shell_remove_file_spec(wide)?,
             Builtin::ModuleList => self.process_modules()?,
             Builtin::ProcessOpen => self.open_current_process()?,
+            Builtin::ProcessToken => self.open_process_token()?,
+            Builtin::TokenInformation => self.token_information()?,
+            Builtin::SidString => self.sid_string()?,
+            Builtin::LocalAlloc => self.local_alloc()?,
+            Builtin::LocalFree => self.local_free()?,
+            Builtin::InitOnceInitialize | Builtin::InitOnceBegin | Builtin::InitOnceComplete => {
+                return self.init_once(api);
+            }
             Builtin::ProcessRead => self.read_current_process()?,
             Builtin::ProcessImage(wide) => self.process_image(wide)?,
             Builtin::ProcessFullImage(wide) => self.process_full_image(wide)?,
@@ -396,6 +408,10 @@ impl GuestRuntime {
                 });
                 self.write(self.win_arg(0)?, info.as_bytes())?;
                 0
+            }
+            // x64 虚拟 CPU 支持 SSE/SSE2 和页执行权限。INT 29h 由进程运行时处理。
+            Builtin::ProcessorFeature => {
+                u64::from(matches!(dword(self.win_arg(0)?), 6 | 9 | 10 | 12 | 23))
             }
             Builtin::ProcessCreate(wide) => return self.start_command(wide),
             Builtin::WinExec => return self.start_legacy_command(),
@@ -561,7 +577,7 @@ impl GuestRuntime {
             return Ok(Effect::Return(0));
         };
         let bytes = read_pe(&path)?;
-        let (module, pending) = self.load_image(&host, Some(path), &bytes)?;
+        let (module, pending) = self.load_image(&host, Some(path), &bytes, None)?;
         abi::return_to_caller(&mut self.cpu, module.base)?;
         self.begin_attach(&pending)?;
         Ok(Effect::Continue)
@@ -1153,6 +1169,20 @@ impl GuestRuntime {
             self.write(out, if wide { &[0, 0] } else { &[0] })?;
             Ok(0)
         }
+    }
+
+    /// 在原缓冲区删除文件名。没有可移除部分时保留输入。
+    fn shell_remove_file_spec(&mut self, wide: bool) -> Result<u64, Error> {
+        let output = self.win_arg(0)?;
+        if output == 0 {
+            return Ok(0);
+        }
+        let path = self.string(output, wide)?;
+        let Some(parent) = remove_file_spec(&path) else {
+            return Ok(0);
+        };
+        self.write(output, &text_bytes(parent, wide))?;
+        Ok(1)
     }
 
     /// 返回模拟电脑自身的 `NetBIOS` 和 DNS 名称。
