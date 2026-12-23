@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import subprocess
 
+from winemu.system_libraries import configured_system32
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -16,8 +18,9 @@ def main() -> None:
     args = parser.parse_args()
     env = dict(os.environ)
     env.pop("VIRTUAL_ENV", None)
-    if args.system32 is not None:
-        env["WINEMU_SYSTEM32"] = str(args.system32.resolve())
+    system32 = configured_system32(args.system32)
+    if system32 is not None:
+        env["WINEMU_SYSTEM32"] = str(system32.resolve())
 
     commands = (
         ("install", ["uv", "sync", "--locked", "--reinstall-package", "winemu"]),

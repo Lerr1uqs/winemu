@@ -16,6 +16,7 @@ from typing import Literal, TypeAlias
 from uuid import UUID
 
 from winemu import CallContext, Emulator, EventLogEntry, Module, Service, WinEmuError
+from winemu.system_libraries import configured_system32
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DLL = ROOT / "assets" / "TestcaseCtfTuringSDK.dll"
@@ -527,16 +528,17 @@ def main() -> None:
     parser.add_argument("--report", type=Path, help="将 --items 的审计结果写成 JSON")
     parser.add_argument("--system32", type=Path, help="从授权目录装载原生 ntdll 支持指针编解码")
     args = parser.parse_args()
+    system32 = configured_system32(args.system32)
     imports = tuple(pe_imports(args.dll))
     if args.items:
         print_summary(
-            audit_items(args.dll, imports, args.occupy_with, args.system32, args.base), args.report,
-            native_pointer_codec=args.system32 is not None,
+            audit_items(args.dll, imports, args.occupy_with, system32, args.base), args.report,
+            native_pointer_codec=system32 is not None,
         )
         return
     if args.report is not None:
         parser.error("--report 需要与 --items 一起使用")
-    emu, module = prepare(args.dll, imports, args.occupy_with, args.system32, args.base)
+    emu, module = prepare(args.dll, imports, args.occupy_with, system32, args.base)
     with emu.trace(module.base, module.base + module.size, limit=200_000) as trace:
         emu.initialize()
         print(f"{module.name}  base={module.base:#x}  TLS 和 DllMain 初始化成功")

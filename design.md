@@ -9,6 +9,7 @@ WinEmu 将 PE 装载、机器执行和 Windows 进程模型分成独立的 Rust 
 - `Image::parse(&[u8]) -> Result<Image, Error>` 提取 PE32+ 节、入口、导入、导出、重定位和静态 TLS。导入符号以 `Symbol::Name` 和 `Symbol::Ordinal` 表示。
 - `Modules` 持有已发布映像。`LoadPlan` 从显式目录按 Windows DLL 名查找，为新增映像选择首选基址或固定区域内的 64 KiB 对齐基址。遍历已引用的 PE 和导出转发，先确定全部 IAT 地址，再写入映像、重定位和 IAT，并按节的 COFF 标记设置 Unicorn 页权限。初始化遍历对同一模块只入队一次。
 - `DllMain` 及 TLS 回调通过独立返回跳板串接。调用来源可以是外部装载、EXE 启动，也可以是 guest 调用 `LoadLibraryA/W`。真实系统依赖可以放在独立的 System32 目录。API-set 默认宿主由版本 6 命名空间解析。
+- 系统库 CLI 用清单哈希标识缓存版本。Release 下载验证整包、清单和逐文件哈希，通过后发布完整 System32 目录。资源准备独立于 PE 装载，运行用例时只读取本地缓存。
 
 ### Execution and reentry
 

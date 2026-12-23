@@ -13,11 +13,21 @@ uv run python examples/run_fixture.py build/fixtures/main.exe
 uv run python scripts/full_test.py --keep-logs
 ```
 
-用授权取得的 Windows x64 DLL 验证真实系统库。可以提供整套 System32，也可以只提供目标和所需依赖。`apisetschema.dll` 存在时会读取其中的默认 API-set 宿主映射。
+### Windows 系统库资源
+
+WinEmu 沿用 Rundroid 的独立资源缓存。首批为 `ntdll.dll`，用于执行真实 Windows 系统库及指针编解码。可附带同一份 Windows 的 `apisetschema.dll`，用于解析 API-set。当前 SDK 验收中，`kernel32`、`kernelbase`、`crypt32` 和 `wintrust` 的相关接口由 WinEmu 提供，真实整库装载还需要延迟导入支持。
 
 ```sh
-uv run python scripts/full_test.py --system32 /mnt/c/Windows/System32 --keep-logs
+uv run winemu-system-libs import --system32 /mnt/c/Windows/System32
+uv run winemu-system-libs check
+uv run python scripts/full_test.py --keep-logs
 ```
+
+Windows 上用 `C:\Windows\System32` 作为导入路径。导入检查 AMD64 PE32+ 和逐文件 SHA-256，并按清单身份安装缓存。Linux/macOS 缓存位于 `$XDG_CACHE_HOME/winemu/assets`，默认 `~/.cache/winemu/assets`。Windows 缓存位于 `%LOCALAPPDATA%\winemu\assets`，也可以用 `WINEMU_ASSETS_DIR` 覆盖。用例和全量测试依次查找 `--system32`、`WINEMU_SYSTEM32` 和已校验缓存。应用脚本可以用 `configured_system32()` 取得路径并传给 `Emulator(system32=...)`。
+
+对具备分发权的资产，用 `uv run winemu-system-libs pack --output build/windows-x64-system32.zip --release-url <最终的 HTTPS Release URL>` 生成 ZIP 和锁。用 `uv run winemu-system-libs download --lock windows-x64-system32.lock.json` 安装 Release 资产，可用 `install --lock <锁文件> --bundle <ZIP>` 离线安装。锁文件固定 ZIP 大小、ZIP SHA-256 和清单 SHA-256，清单固定逐文件 SHA-256。`download` 是联网入口。
+
+微软系统 DLL 的公开发布以适用授权为准。默认从本地授权安装导入。Visual C++ Redistributable DLL 随实际样本需求按微软 REDIST 清单评估。[Windows 授权条款](https://www.microsoft.com/content/dam/microsoft/usetm/documents/windows/11/oem-%28pre-installed%29/UseTerms_OEM_Windows_11_English.pdf) · [Visual C++ 分发说明](https://learn.microsoft.com/en-us/cpp/windows/determining-which-dlls-to-redistribute)
 
 本地 wheel 可用 `uv build --wheel` 构建。发行前需要确认 WinEmu 自身的发布许可和其 [Unicorn 依赖的许可证](https://github.com/unicorn-engine/unicorn/blob/master/COPYING)。
 

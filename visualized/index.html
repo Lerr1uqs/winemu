@@ -116,6 +116,17 @@
 </details>
 
 <details>
+  <summary>系统库资源</summary>
+  <section>
+    <ol>
+      <li>从 Windows x64 System32 导入基线 DLL，或根据锁文件下载授权的 Release ZIP。</li>
+      <li>校验 ZIP、清单及 DLL 的 SHA-256，再把完整版本发布到本地资源缓存。</li>
+      <li>用例从缓存取 <code>ntdll.dll</code>。提供 <code>apisetschema.dll</code> 的系统库目录还可用于解析 API-set。</li>
+    </ol>
+  </section>
+</details>
+
+<details>
   <summary>观测和测试</summary>
   <section>
     <dl>
