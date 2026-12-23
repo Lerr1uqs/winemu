@@ -76,6 +76,21 @@ pub(crate) struct Memory {
 }
 
 impl Memory {
+    /// 汇总 guest 管理池中已预留和实际提交的字节数。
+    pub(crate) fn usage(&self) -> winemu_windows::system::MemoryStatusArgs {
+        let mut usage = winemu_windows::system::MemoryStatusArgs {
+            capacity: SCRATCH_END - SCRATCH_BASE,
+            reserved: 0,
+            committed: 0,
+        };
+        for region in self.allocations.values() {
+            usage.reserved += region.size;
+            usage.committed +=
+                region.pages.iter().filter(|entry| entry.is_some()).count() as u64 * PAGE_SIZE;
+        }
+        usage
+    }
+
     /// 预留范围，或预留并提交指定页。
     pub(crate) fn reserve(
         &mut self,

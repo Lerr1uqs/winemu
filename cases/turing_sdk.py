@@ -124,16 +124,6 @@ def install_crt_environment(emu: Emulator, dll: Path) -> None:
             return capacity
         return length
 
-    @emu.hook_api("kernel32.dll", "GetSystemDirectoryW")
-    def system_directory(ctx: CallContext) -> int:
-        """返回这个 guest 的 Windows 系统目录和所需 UTF-16 容量。"""
-        path = r"C:\Windows\System32"
-        needed = len(path) + 1
-        if ctx.arg(1) < needed:
-            return needed
-        ctx.write(ctx.arg(0), (path + "\0").encode("utf-16le"))
-        return len(path)
-
     @emu.hook_api("kernel32.dll", "GetFileType")
     def file_type(ctx: CallContext) -> int:
         """标准输出和错误输出对应 WinEmu 的捕获通道。"""
@@ -402,6 +392,7 @@ def item_functions(emu: Emulator, module: Module) -> dict[int, tuple[int, int]]:
 def prepare(dll: Path, imports: Iterable[Import], occupant: Path | None) -> tuple[Emulator, Module]:
     """装载一个独立的测试进程，注册明确范围内的 Win32 语义。"""
     emu = Emulator(command_line=r"C:\winemu\fixture.exe")
+    emu.configure_volume("C:", 64 * 1024 * 1024)
     if occupant:
         emu.load(occupant)
     install_host_timers(emu)

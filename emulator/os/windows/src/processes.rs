@@ -7,6 +7,12 @@ use zerocopy::{
     byteorder::little_endian::{U32, U64},
 };
 
+use crate::snapshot::Snapshot;
+
+pub const PROCESS_VM_READ: u32 = 0x10;
+pub const PROCESS_QUERY_INFORMATION: u32 = 0x400;
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
 pub const STDOUT: u64 = 0x3000_0001;
 pub const STDERR: u64 = 0x3000_0002;
 
@@ -22,6 +28,8 @@ pub struct ProcessInformation {
 
 enum Handle {
     Process(u32),
+    CurrentProcess(u32),
+    Snapshot(Box<Snapshot>),
     Thread(u32),
     Pipe {
         id: u64,
@@ -77,6 +85,13 @@ impl Processes {
     pub fn exit_code(&self, handle: u64, thread: bool) -> Option<u32> {
         match self.handles.get(&handle)? {
             Handle::Process(code) if !thread => Some(*code),
+            Handle::CurrentProcess(access)
+                if !thread
+                    && access & (PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)
+                        != 0 =>
+            {
+                Some(259)
+            }
             Handle::Thread(code) if thread => Some(*code),
             _ => None,
         }
@@ -89,6 +104,36 @@ impl Processes {
             self.handles.get(&handle),
             Some(Handle::Process(_) | Handle::Thread(_))
         )
+    }
+
+    /// 为模拟进程自身分配一个独立句柄。
+    pub fn open_current(&mut self, access: u32) -> u64 {
+        self.insert(Handle::CurrentProcess(access))
+    }
+
+    /// 返回当前 guest 进程句柄被授予的权限。
+    #[must_use]
+    pub fn current_access(&self, handle: u64) -> Option<u32> {
+        if handle == u64::MAX {
+            return Some(u32::MAX);
+        }
+        match self.handles.get(&handle)? {
+            Handle::CurrentProcess(access) => Some(*access),
+            _ => None,
+        }
+    }
+
+    /// 发布快照并分配独立的可关闭句柄。
+    pub fn snapshot(&mut self, data: Snapshot) -> u64 {
+        self.insert(Handle::Snapshot(Box::new(data)))
+    }
+
+    /// 通过快照句柄获得内部枚举游标。
+    pub fn snapshot_mut(&mut self, handle: u64) -> Option<&mut Snapshot> {
+        match self.handles.get_mut(&handle)? {
+            Handle::Snapshot(data) => Some(data),
+            _ => None,
+        }
     }
 
     /// 创建一对独立的匿名管道读写句柄。
@@ -195,7 +240,12 @@ impl Processes {
                 }
                 true
             }
-            Some(Handle::Process(_) | Handle::Thread(_)) => true,
+            Some(
+                Handle::Process(_)
+                | Handle::Thread(_)
+                | Handle::CurrentProcess(_)
+                | Handle::Snapshot(_),
+            ) => true,
             None => false,
         }
     }

@@ -84,6 +84,7 @@
     <dl>
       <dt>命令启动</dt><dd><code>CreateProcessA/W</code> 或 <code>WinExec</code> 到达 Rust 跳板，Python 的 <code>intercept_commands</code> 返回虚拟退出结果。</dd>
       <dt>进程与管道</dt><dd>Rust 发布可等待的 guest 句柄。重定向输出写到虚拟匿名管道，调用方使用 <code>ReadFile</code> 读取。</dd>
+      <dt>进程自省</dt><dd>Tool Help 快照冻结当前 guest 进程及线程。自身进程句柄带访问权限，内存读取检查 guest 页权限。</dd>
       <dt>进程内 COM</dt><dd>显式注册 guest DLL 后，<code>CoCreateInstance</code> 通过重入执行真实的类工厂和对象构造。</dd>
     </dl>
   </section>

@@ -79,6 +79,7 @@ pub struct Files {
     directory: String,
     nodes: BTreeMap<String, Node>,
     directories: BTreeSet<String>,
+    volumes: BTreeMap<char, u64>,
     searches: BTreeMap<u64, VecDeque<FindData>>,
     handles: BTreeMap<u64, OpenFile>,
     next: u64,
@@ -92,6 +93,7 @@ impl Default for Files {
             directory: "C:\\".into(),
             nodes: BTreeMap::new(),
             directories: BTreeSet::new(),
+            volumes: BTreeMap::new(),
             searches: BTreeMap::new(),
             next_search: 0x3100_0000,
             handles: BTreeMap::new(),
@@ -189,6 +191,17 @@ impl Files {
         let Some(normalized) = self.path(path) else {
             return false;
         };
+        let drive = char::from(normalized.as_bytes()[0]);
+        if let Some(&capacity) = self.volumes.get(&drive) {
+            let previous = self
+                .nodes
+                .get(&normalized)
+                .map_or(0, |node| node.bytes.len() as u64);
+            let used = self.volume_used(drive) - previous;
+            if bytes.len() as u64 > capacity - used {
+                return false;
+            }
+        }
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
         self.nodes.insert(
             normalized,
@@ -198,6 +211,50 @@ impl Files {
             },
         );
         true
+    }
+
+    /// 设置虚拟盘的挂载数据配额。
+    pub fn configure_volume(&mut self, name: &str, capacity: u64) -> bool {
+        let [letter, b':'] = *name.as_bytes() else {
+            return false;
+        };
+        if !letter.is_ascii_alphabetic() {
+            return false;
+        }
+        let drive = char::from(letter.to_ascii_uppercase());
+        if capacity < self.volume_used(drive) {
+            return false;
+        }
+        self.volumes.insert(drive, capacity);
+        true
+    }
+
+    /// 从当前挂载节点统计同一卷实际占用的字节。
+    fn volume_used(&self, drive: char) -> u64 {
+        let prefix = format!("{drive}:\\");
+        self.nodes
+            .range(prefix.clone()..)
+            .take_while(|(path, _)| path.starts_with(&prefix))
+            .map(|(_, node)| node.bytes.len() as u64)
+            .sum()
+    }
+
+    /// 查询虚拟盘容量。None 表示这个盘还未配置容量。
+    pub fn disk_space(&self, directory: Option<&str>) -> Result<Option<(u64, u64)>, u32> {
+        let directory = directory
+            .map_or_else(|| Some(self.directory.clone()), |name| self.path(name))
+            .ok_or(3_u32)?;
+        if self
+            .attributes(&directory)
+            .is_none_or(|entry| entry.flags() != 0x10)
+        {
+            return Err(3);
+        }
+        let drive = char::from(directory.as_bytes()[0]);
+        Ok(self
+            .volumes
+            .get(&drive)
+            .map(|&capacity| (capacity, capacity - self.volume_used(drive))))
     }
 
     /// 打开一个只读节点，创建独立的读取游标。

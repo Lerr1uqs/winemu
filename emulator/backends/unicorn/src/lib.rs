@@ -247,6 +247,29 @@ impl Machine {
             .map(|region| Prot(region.perms)))
     }
 
+    /// 判断给定连续 guest 区间是否已映射并具有所需权限。
+    pub fn allows_access(&self, start: u64, size: u64, permissions: Prot) -> Result<bool, Error> {
+        let Some(last) = start.checked_add(size.saturating_sub(1)) else {
+            return Ok(false);
+        };
+        let mut cursor = start;
+        let mut regions = self.uc.mem_regions()?;
+        regions.sort_unstable_by_key(|region| region.begin);
+        for region in regions {
+            if region.end < cursor {
+                continue;
+            }
+            if region.begin > cursor || Prot(region.perms) & permissions != permissions {
+                return Ok(false);
+            }
+            if region.end >= last {
+                return Ok(true);
+            }
+            cursor = region.end + 1;
+        }
+        Ok(false)
+    }
+
     /// 读取 guest 内存。
     pub fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
         Ok(self.uc.mem_read(address, bytes)?)

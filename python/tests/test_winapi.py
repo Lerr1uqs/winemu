@@ -402,3 +402,174 @@ def test_create_directory_validates_virtual_parent() -> None:
     assert emu.call(attrs, path) == 0x10
     assert emu.call(create, path, 0) == 0
     assert emu.call(last_error) == 183
+
+
+def test_guest_self_process_access_and_read_permissions() -> None:
+    """[TEST] 自身进程句柄受权限与 guest 页保护约束，并回写读取长度。"""
+    emu = Emulator(command_line=r'"C:\WinEmu Test\sample.exe" --option')
+    source = emu.allocate(32)
+    output = emu.allocate(512)
+    emu.write(source, b"guest-owned")
+    process_id = emu.call(emu.resolve("kernel32.dll", "GetCurrentProcessId"))
+    open_process = emu.resolve("kernel32.dll", "OpenProcess")
+    read = emu.resolve("kernel32.dll", "ReadProcessMemory")
+    close = emu.resolve("kernel32.dll", "CloseHandle")
+    image = emu.resolve("kernel32.dll", "K32GetModuleFileNameExW")
+    last_error = emu.resolve("kernel32.dll", "GetLastError")
+
+    query = emu.call(open_process, 0x400, 0, process_id)
+    access = emu.call(open_process, 0x410, 0, process_id)
+    assert query and access and access != query
+    assert emu.call(open_process, 0x1FFFFF, 0, process_id + 99) == 0
+    assert emu.call(last_error) == 87
+    assert emu.call(read, query, source, output, 11, output + 64) == 0
+    assert emu.call(last_error) == 5
+    assert emu.call(read, access, source, output, 11, output + 64) == 1
+    assert emu.read(output, 11) == b"guest-owned"
+    assert int.from_bytes(emu.read(output + 64, 8), "little") == 11
+
+    assert emu.protect(source, 4096, Protection.NONE) == Protection.READ_WRITE
+    assert emu.call(read, access, source, output, 11, output + 64) == 0
+    assert emu.call(last_error) == 299
+    assert emu.read(output + 64, 8) == bytes(8)
+    length = emu.call(image, query, 0, output, 256)
+    assert emu.read(output, (length + 1) * 2).decode("utf-16le") == "C:\\WinEmu Test\\sample.exe\0"
+    assert emu.call(close, query) == 1
+    assert emu.call(image, query, 0, output, 256) == 0
+    assert emu.call(last_error) == 6
+
+
+def test_toolhelp_snapshot_freezes_guest_threads() -> None:
+    """[TEST] 创建时刻的进程线程数、线程列表和独立快照游标可验证。"""
+    emu = Emulator(command_line=r"C:\guest\snapshot.exe")
+    data = emu.allocate(4096)
+    entry = emu.allocate(4096, Protection.READ_EXECUTE)
+    emu.write(entry, b"\xc3")  # [TEST] 不读取参数的 guest ret。
+    kernel = "kernel32.dll"
+    snapshot = emu.resolve(kernel, "CreateToolhelp32Snapshot")
+    process_first = emu.resolve(kernel, "Process32FirstW")
+    process_next = emu.resolve(kernel, "Process32NextW")
+    thread_first = emu.resolve(kernel, "Thread32First")
+    thread_next = emu.resolve(kernel, "Thread32Next")
+    create = emu.resolve(kernel, "CreateThread")
+    close = emu.resolve(kernel, "CloseHandle")
+
+    before = emu.call(snapshot, 6, 0)
+    thread_id_slot = data + 1000
+    assert emu.call(create, 0, 0, entry, 0, 4, thread_id_slot) != 0
+    added = int.from_bytes(emu.read(thread_id_slot, 4), "little")
+    after = emu.call(snapshot, 6, 0)
+
+    def process_threads(handle: int) -> int:
+        """[TEST] 从 Win64 PROCESSENTRY32W 读取映像名和线程计数。"""
+        emu.write(data, (568).to_bytes(4, "little"))
+        assert emu.call(process_first, handle, data) == 1
+        image = emu.read(data + 44, 520).decode("utf-16le").split("\0", 1)[0]
+        assert image == "snapshot.exe"
+        assert emu.call(process_next, handle, data) == 0
+        return int.from_bytes(emu.read(data + 28, 4), "little")
+
+    assert process_threads(before) == 1
+    assert process_threads(after) == 2
+    emu.write(data, (28).to_bytes(4, "little"))
+    assert emu.call(thread_first, after, data) == 1
+    assert emu.call(thread_next, after, data) == 1
+    assert int.from_bytes(emu.read(data + 8, 4), "little") == added
+    assert emu.call(thread_next, after, data) == 0
+    assert emu.call(close, before) == 1
+    assert emu.call(close, after) == 1
+
+
+def test_virtual_computer_name_and_memory_usage() -> None:
+    """[TEST] 电脑名称走 guest 配置，内存状态区分预留与提交。"""
+    emu = Emulator()
+    data = emu.allocate(4096)
+    kernel = "kernel32.dll"
+    name = emu.resolve(kernel, "GetComputerNameExW")
+    status = emu.resolve(kernel, "GlobalMemoryStatusEx")
+    reserve = emu.resolve(kernel, "VirtualAlloc")
+    capacity_slot = data + 128
+    emu.write(capacity_slot, (1).to_bytes(4, "little"))
+    assert emu.call(name, 0, data, capacity_slot) == 0
+    assert int.from_bytes(emu.read(capacity_slot, 4), "little") == 7
+    assert emu.call(name, 0, data, capacity_slot) == 1
+    assert emu.read(data, 14).decode("utf-16le") == "WINEMU\0"
+
+    def usage() -> tuple[int, int]:
+        """[TEST] 读取可用提交容量和可用地址空间。"""
+        emu.write(data, (64).to_bytes(4, "little"))
+        assert emu.call(status, data) == 1
+        return (
+            int.from_bytes(emu.read(data + 16, 8), "little"),
+            int.from_bytes(emu.read(data + 48, 8), "little"),
+        )
+
+    physical, virtual = usage()
+    region = emu.call(reserve, 0, 8192, 0x2000, Protection.READ_WRITE)
+    assert region
+    assert usage() == (physical, virtual - 8192)
+    assert emu.call(reserve, region, 4096, 0x1000, Protection.READ_WRITE) == region
+    assert usage() == (physical - 4096, virtual - 8192)
+
+
+def test_query_full_process_image_name_with_limited_handle() -> None:
+    """[TEST] 受限查询句柄可取得 guest DOS 路径，容量按 API 的字节规则回写。"""
+    path = r"C:\guest\native.exe"
+    emu = Emulator(command_line=path + " --startup")
+    memory = emu.allocate(512)
+    pid = emu.call(emu.resolve("kernel32.dll", "GetCurrentProcessId"))
+    handle = emu.call(emu.resolve("kernel32.dll", "OpenProcess"), 0x1000, 0, pid)
+    query = emu.resolve("kernel32.dll", "QueryFullProcessImageNameA")
+    size = memory + 256
+    emu.write(size, (4).to_bytes(4, "little"))
+    assert emu.call(query, handle, 0, memory, size) == 0
+    assert emu.call(emu.resolve("kernel32.dll", "GetLastError")) == 122
+    emu.write(size, (256).to_bytes(4, "little"))
+    assert emu.call(query, handle, 0, memory, size) == 1
+    assert int.from_bytes(emu.read(size, 4), "little") == len(path)
+    assert emu.read(memory, len(path) + 1) == path.encode() + bytes(1)
+
+
+def test_virtual_volume_quota_matches_disk_space_query() -> None:
+    """[TEST] 盘容量来自配置，数据替换重算占用，超额挂载保持实际剩余空间。"""
+    emu = Emulator()
+    emu.configure_volume("D:", 12)
+    emu.mount_file(r"D:\temp\asset.bin", b"abcde")
+    emu.mount_file(r"C:\separate.bin", b"unrelated")
+    memory = emu.allocate(256)
+    emu.write(memory, (r"D:\temp" + "\0").encode("utf-16le"))
+    query = emu.resolve("kernel32.dll", "GetDiskFreeSpaceExW")
+
+    def space() -> tuple[int, ...]:
+        """[TEST] 读取 API 写入的可用、总容量和总空闲字节。"""
+        assert emu.call(query, memory, memory + 64, memory + 72, memory + 80) == 1
+        return tuple(int.from_bytes(emu.read(memory + offset, 8), "little") for offset in (64, 72, 80))
+
+    assert space() == (7, 12, 7)
+    emu.mount_file(r"D:\temp\asset.bin", b"abcdefgh")
+    assert space() == (4, 12, 4)
+    with pytest.raises(ValueError, match="容量"):
+        emu.mount_file(r"D:\next.bin", b"abcde")
+    assert space() == (4, 12, 4)
+
+
+def test_installation_directories_and_static_utc_metadata() -> None:
+    """[TEST] A/W 目录共用 SYSTEMROOT，UTC 元数据不依赖宿主时区。"""
+    emu = Emulator(environment={"SYSTEMROOT": r"D:\GuestWindows"})
+    memory = emu.allocate(4096)
+    kernel = "kernel32.dll"
+    win_dir = emu.resolve(kernel, "GetWindowsDirectoryW")
+    sys_dir = emu.resolve(kernel, "GetSystemDirectoryA")
+    path = r"D:\GuestWindows"
+    sys_path = path + r"\System32"
+    assert emu.call(win_dir, memory, 1) == len(path) + 1
+    assert emu.call(win_dir, memory, 128) == len(path)
+    assert emu.read(memory, (len(path) + 1) * 2).decode("utf-16le") == path + "\0"
+    assert emu.call(sys_dir, memory, 128) == len(sys_path)
+    assert emu.read(memory, len(sys_path) + 1) == sys_path.encode() + bytes(1)
+    emu.write(memory, b"\xff" * 172)
+    assert emu.call(emu.resolve(kernel, "GetTimeZoneInformation"), memory) == 0
+    timezone = emu.read(memory, 172)
+    assert timezone[:4] == bytes(4)
+    assert timezone[4:68].decode("utf-16le").split("\0", 1)[0] == "Coordinated Universal Time"
+    assert timezone[68:] == bytes(104)

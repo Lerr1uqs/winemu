@@ -4,6 +4,7 @@ mod abi;
 mod command;
 mod loader;
 mod memory;
+mod process_info;
 mod scheduler;
 mod tls;
 mod windows;

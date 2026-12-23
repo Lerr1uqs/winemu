@@ -101,6 +101,8 @@ def command(request: CommandRequest) -> CommandResult:
 
 已装载的 guest COM DLL 可用 `emu.register_com_server(clsid, module)` 注册进程内类。注册后，`CoCreateInstance` 实际执行对应 DLL 的 `DllGetClassObject` 和 `IClassFactory::CreateInstance`。同时支持从 `USERPROFILE`、`APPDATA` 等 guest 配置解析 Known Folder，文件属性、目录创建和枚举使用虚拟文件系统，文件内容由 `mount_file` 提供的虚拟节点决定。
 
+Tool Help 的进程和线程快照取自调度器。进程查询只解析 WinEmu 自己的进程句柄，`ReadProcessMemory` 读取实际映射且可读的 guest 页。电脑名称和静态 UTC 时区来自虚拟 Windows，`GlobalMemoryStatusEx` 统计 guest 分配池的预留与提交。用 `emu.configure_volume("C:", capacity)` 为虚拟盘设置真实挂载配额，`GetDiskFreeSpaceEx` 根据已挂载字节报告剩余空间。SDK 用例的 C 盘配额为 64 MiB。
+
 ## 支持范围
 
 - PE32+ AMD64 用户态 EXE/DLL。支持基址冲突后的 DIR64 修正、静态导入的多 DLL 装载、导出转发、静态 TLS 和 DLL 初始化。默认从目标目录、`dll_dirs` 和 `system32` 查找 DLL。

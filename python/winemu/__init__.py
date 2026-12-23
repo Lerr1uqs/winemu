@@ -300,6 +300,10 @@ class Emulator:
         """写入 guest 内存。"""
         self._native.write(address, data)
 
+    def configure_volume(self, name: str, capacity: int) -> None:
+        """为虚拟盘设置容量和挂载配额。"""
+        self._native.configure_volume(name, capacity)
+
     def mount_file(self, path: str, data: bytes) -> None:
         """将字节挂载到 guest 只读文件系统。"""
         self._native.mount_file(path, data)

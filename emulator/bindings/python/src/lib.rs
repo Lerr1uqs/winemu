@@ -343,6 +343,11 @@ impl PyRuntime {
         self.0.set_directory(path).map_err(project)
     }
 
+    /// 设置 guest 盘配额，用于挂载和 Win32 空间查询。
+    fn configure_volume(&mut self, name: &str, capacity: u64) -> PyResult<()> {
+        self.0.configure_volume(name, capacity).map_err(project)
+    }
+
     /// 以脚本提供的内容挂载 virtual Windows 文件。
     fn mount_file(&mut self, path: &str, data: &[u8]) -> PyResult<()> {
         self.0.mount_file(path, data).map_err(project)

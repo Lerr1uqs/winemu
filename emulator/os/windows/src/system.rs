@@ -48,3 +48,84 @@ impl SystemInfo {
         }
     }
 }
+
+/// Windows x64 MEMORYSTATUSEX 的布局，数值来自虚拟分配账本。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+pub struct MemoryStatus {
+    length: U32,
+    load: U32,
+    total_physical: U64,
+    available_physical: U64,
+    total_page_file: U64,
+    available_page_file: U64,
+    total_virtual: U64,
+    available_virtual: U64,
+    available_extended_virtual: U64,
+}
+
+pub struct MemoryStatusArgs {
+    pub capacity: u64,
+    pub reserved: u64,
+    pub committed: u64,
+}
+
+impl MemoryStatus {
+    /// 将分配上限、预留页和提交页投影成 guest 独立的内存视图。
+    ///
+    /// # Panics
+    ///
+    /// 调用方传入的容量必须大于零，提交与预留都必须在容量内。
+    #[must_use]
+    pub fn from_usage(args: &MemoryStatusArgs) -> Self {
+        let load = u32::try_from(args.committed * 100 / args.capacity).expect("百分比不超过 100");
+        let physical = args.capacity - args.committed;
+        Self {
+            length: 64.into(),
+            load: load.into(),
+            total_physical: args.capacity.into(),
+            available_physical: physical.into(),
+            total_page_file: args.capacity.into(),
+            available_page_file: physical.into(),
+            total_virtual: args.capacity.into(),
+            available_virtual: (args.capacity - args.reserved).into(),
+            available_extended_virtual: U64::ZERO,
+        }
+    }
+}
+
+/// Windows 时区结构，固定 UTC guest 没有夏令时切换。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+pub struct TimeZoneInformation {
+    bias: U32,
+    standard_name: [U16; 32],
+    standard_date: [u8; 16],
+    standard_bias: U32,
+    daylight_name: [U16; 32],
+    daylight_date: [u8; 16],
+    daylight_bias: U32,
+}
+
+impl TimeZoneInformation {
+    /// 返回 UTC 的静态时区元数据。
+    #[must_use]
+    pub fn utc() -> Self {
+        let mut standard_name = [U16::ZERO; 32];
+        for (slot, unit) in standard_name
+            .iter_mut()
+            .zip("Coordinated Universal Time".encode_utf16())
+        {
+            *slot = unit.into();
+        }
+        Self {
+            bias: U32::ZERO,
+            standard_name,
+            standard_date: [0; 16],
+            standard_bias: U32::ZERO,
+            daylight_name: [U16::ZERO; 32],
+            daylight_date: [0; 16],
+            daylight_bias: U32::ZERO,
+        }
+    }
+}

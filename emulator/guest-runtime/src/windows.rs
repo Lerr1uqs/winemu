@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use winemu_windows::{
     shell::{Folder, combine_path},
-    system::{SystemInfo, SystemInfoArgs},
+    system::{MemoryStatus, SystemInfo, SystemInfoArgs, TimeZoneInformation},
 };
 use zerocopy::IntoBytes;
 
@@ -283,7 +283,9 @@ impl GuestRuntime {
     /// 挂载只读 guest 文件，文件内容由调用方提供。
     pub fn mount_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
         if !self.files.mount(path, bytes) {
-            return Err(Error::Input("无效的 Windows guest 文件路径"));
+            return Err(Error::Input(
+                "无效的 Windows guest 文件路径，或超出虚拟盘容量",
+            ));
         }
         Ok(())
     }
@@ -315,6 +317,12 @@ impl GuestRuntime {
             Builtin::KnownFolder | Builtin::LegacyFolder(_) => self.shell_folder(api)?,
             Builtin::ShellCombine(wide) => self.shell_combine(wide)?,
             Builtin::ModuleList => self.process_modules()?,
+            Builtin::ProcessOpen => self.open_current_process()?,
+            Builtin::ProcessRead => self.read_current_process()?,
+            Builtin::ProcessImage(wide) => self.process_image(wide)?,
+            Builtin::ProcessFullImage(wide) => self.process_full_image(wide)?,
+            Builtin::ToolhelpSnapshot => self.toolhelp_snapshot()?,
+            Builtin::SnapshotProcess(_) | Builtin::SnapshotThread(_) => self.snapshot_entry(api)?,
             Builtin::ShellExists(wide) => {
                 let address = self.win_arg(0)?;
                 u64::from(
@@ -328,9 +336,30 @@ impl GuestRuntime {
             Builtin::FileAttributes(wide) => self.file_attributes(wide, false)?,
             Builtin::FileAttributesEx(wide) => self.file_attributes(wide, true)?,
             Builtin::DirectoryCreate(wide) => self.directory_create(wide)?,
+            Builtin::DiskSpace(wide) => self.disk_space(wide)?,
             Builtin::TaskMemoryAlloc => self.heap_api(Builtin::Malloc)?,
             Builtin::TaskMemoryFree => {
                 self.heap_api(Builtin::Free)?;
+                0
+            }
+            Builtin::MemoryStatus => {
+                let output = self.win_arg(0)?;
+                let mut length = [0; 4];
+                self.read(output, &mut length)?;
+                if u32::from_le_bytes(length) as usize == size_of::<MemoryStatus>() {
+                    let status = MemoryStatus::from_usage(&self.memory.usage());
+                    self.write(output, status.as_bytes())?;
+                    1
+                } else {
+                    self.set_last_error(87)?;
+                    0
+                }
+            }
+            Builtin::ComputerName(wide) => self.computer_name(wide)?,
+            Builtin::WindowsDirectory(wide) => self.windows_directory(Folder::Windows, wide)?,
+            Builtin::SystemDirectory(wide) => self.windows_directory(Folder::System, wide)?,
+            Builtin::TimeZoneInformation => {
+                self.write(self.win_arg(0)?, TimeZoneInformation::utc().as_bytes())?;
                 0
             }
             Builtin::SystemInfo => {
@@ -642,6 +671,38 @@ impl GuestRuntime {
         }
     }
 
+    /// 配置一块虚拟盘的容量并保留已挂载文件的占用。
+    pub fn configure_volume(&mut self, name: &str, capacity: u64) -> Result<(), Error> {
+        if !self.files.configure_volume(name, capacity) {
+            return Err(Error::Input("虚拟盘名称无效，或容量小于已用空间"));
+        }
+        Ok(())
+    }
+
+    /// 报告实际配置的虚拟盘配额和挂载数据占用。
+    fn disk_space(&mut self, wide: bool) -> Result<u64, Error> {
+        let pointer = self.win_arg(0)?;
+        let directory = (pointer != 0)
+            .then(|| self.string(pointer, wide))
+            .transpose()?;
+        match self.files.disk_space(directory.as_deref()) {
+            Ok(Some((capacity, free))) => {
+                for (index, value) in [(1, free), (2, capacity), (3, free)] {
+                    let slot = self.win_arg(index)?;
+                    if slot != 0 {
+                        self.write(slot, &value.to_le_bytes())?;
+                    }
+                }
+                Ok(1)
+            }
+            Ok(None) => Err(Error::Input("未配置该 guest 盘的容量")),
+            Err(code) => {
+                self.set_last_error(code)?;
+                Ok(0)
+            }
+        }
+    }
+
     /// 在 guest 的虚拟文件系统中新建目录。
     fn directory_create(&mut self, wide: bool) -> Result<u64, Error> {
         let pointer = self.win_arg(0)?;
@@ -678,29 +739,6 @@ impl GuestRuntime {
         } else {
             Ok(u64::from(attributes.flags()))
         }
-    }
-
-    /// 枚举当前 guest 自己实际装载的 PE 基址。
-    fn process_modules(&mut self) -> Result<u64, Error> {
-        if self.win_arg(0)? != u64::MAX {
-            self.set_last_error(6)?;
-            return Ok(0);
-        }
-        let out = self.win_arg(1)?;
-        let capacity = dword(self.win_arg(2)?);
-        let needed = self.win_arg(3)?;
-        if needed == 0 || (capacity >= 8 && out == 0) {
-            self.set_last_error(87)?;
-            return Ok(0);
-        }
-        let mut modules = self.modules();
-        modules.sort_unstable_by_key(|module| (module.is_dll, module.base));
-        let bytes = u32::try_from(modules.len() * 8).map_err(|_| Error::AddressSpace)?;
-        self.write(needed, &bytes.to_le_bytes())?;
-        for (i, module) in modules.iter().take((capacity / 8) as usize).enumerate() {
-            self.write(out + i as u64 * 8, &module.base.to_le_bytes())?;
-        }
-        Ok(1)
     }
 
     /// 按 Win32 文件搜索入口返回虚拟目录项。
@@ -953,6 +991,50 @@ impl GuestRuntime {
         }
     }
 
+    /// 返回模拟电脑自身的 `NetBIOS` 和 DNS 名称。
+    fn computer_name(&mut self, wide: bool) -> Result<u64, Error> {
+        let name = match dword(self.win_arg(0)?) {
+            0 | 4 => "WINEMU",
+            1 | 3 | 5 | 7 => "winemu",
+            2 | 6 => "",
+            _ => {
+                self.set_last_error(87)?;
+                return Ok(0);
+            }
+        };
+        let output = self.win_arg(1)?;
+        let length = self.win_arg(2)?;
+        let mut bytes = [0; 4];
+        self.read(length, &mut bytes)?;
+        let capacity = u32::from_le_bytes(bytes);
+        let needed = u32::try_from(name.len() + 1).expect("固定的 guest 电脑名称");
+        if output == 0 || capacity < needed {
+            self.write(length, &needed.to_le_bytes())?;
+            self.set_last_error(234)?;
+            return Ok(0);
+        }
+        self.write(output, &text_bytes(name, wide))?;
+        self.write(length, &(needed - 1).to_le_bytes())?;
+        Ok(1)
+    }
+
+    /// 通过 Windows 目录 API 获取配置后的安装或系统目录。
+    fn windows_directory(&mut self, folder: Folder, wide: bool) -> Result<u64, Error> {
+        let output = self.win_arg(0)?;
+        let capacity = u64::from(dword(self.win_arg(1)?));
+        let bytes = text_bytes(&self.folder_path(folder, false), wide);
+        let size = bytes.len() as u64 / if wide { 2 } else { 1 };
+        if capacity < size {
+            return Ok(size);
+        }
+        if output == 0 {
+            self.set_last_error(87)?;
+            return Ok(0);
+        }
+        self.write(output, &bytes)?;
+        Ok(size - 1)
+    }
+
     /// 使用同一虚拟目录模型生成 Known Folder 和旧版 CSIDL 的路径。
     fn shell_folder(&mut self, api: Builtin) -> Result<u64, Error> {
         const INVALID: u64 = 0x8007_0057;
@@ -1200,7 +1282,7 @@ impl GuestRuntime {
 }
 
 /// 编码以 NUL 结束的 Windows API 字符串。
-fn text_bytes(value: &str, wide: bool) -> Vec<u8> {
+pub(crate) fn text_bytes(value: &str, wide: bool) -> Vec<u8> {
     if wide {
         value
             .encode_utf16()
