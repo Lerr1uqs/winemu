@@ -21,10 +21,10 @@ def build(output: Path) -> None:
         """以构建目录作为工作目录运行一个 LLVM 工具。"""
         subprocess.run(args, cwd=output, check=True)
 
-    for name in ("kernel32", "advapi32", "shim", "ntdll"):
+    for name in ("kernel32", "advapi32", "shim", "ntdll", "ole32", "oleaut32"):
         run(dlltool, "-m", "i386:x86-64", "-d", str(FIXTURES / f"{name}.def"), "-l", f"{name}.lib")
 
-    for name in ("leaf", "bridge", "dynamic", "tls_fixture", "main", "native_system", "commands", "com_server"):
+    for name in ("leaf", "bridge", "dynamic", "tls_fixture", "main", "native_system", "commands", "com_server", "wmi"):
         run(
             clang, "--target=x86_64-pc-windows-msvc", "-O2", "-ffreestanding",
             "-fno-stack-protector", "-c", str(FIXTURES / f"{name}.c"), "-o", f"{name}.obj",
@@ -47,6 +47,8 @@ def build(output: Path) -> None:
         "/out:commands.exe", "commands.obj", "kernel32.lib")
     run(link, "/nologo", "/nodefaultlib", "/dll", "/noentry",
         "/out:com_server.dll", "com_server.obj")
+    run(link, "/nologo", "/nodefaultlib", "/subsystem:console", "/entry:entry",
+        "/out:wmi.exe", "wmi.obj", "ole32.lib", "oleaut32.lib")
 
 
 if __name__ == "__main__":

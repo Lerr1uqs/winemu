@@ -24,6 +24,22 @@ FACTORY_IID = UUID("2aee0867-3819-4edb-b2e6-5c0a429ee887").bytes_le
 
 Import: TypeAlias = tuple[str, str | int]
 ITEM_TABLE_RVA = 0x1B1BF8
+DEVICE_STATUS_APIS = frozenset((
+    "kernel32.dll!GetSystemFirmwareTable",
+    "kernelbase.dll!GetSystemFirmwareTable",
+    "ole32.dll!CoSetProxyBlanket",
+    "combase.dll!CoSetProxyBlanket",
+    "winemu.wmi.dll!LOCATOR._connect",
+    "winemu.wmi.dll!SERVICES._exec_query",
+    "winemu.wmi.dll!ENUMERATOR._next",
+    "winemu.wmi.dll!ROW._property",
+    "tbs.dll!Tbsi_GetDeviceInfo",
+    "tbs.dll!Tbsi_Context_Create",
+    "tbs.dll!Tbsip_Submit_Command",
+    "user32.dll!EnumDisplayDevicesW",
+    "user32.dll!GetKeyboardLayoutList",
+    "iphlpapi.dll!GetAdaptersAddresses",
+))
 
 
 class MissingImport(WinEmuError):
@@ -42,6 +58,7 @@ class ItemResult:
     item: int
     status: Literal["returned", "missing_api", "guest_error"]
     apis: list[str]
+    device_api_results: dict[str, list[int]]
     missing: str | None = None
     error: str | None = None
     dropped_events: int = 0
@@ -393,6 +410,8 @@ def prepare(dll: Path, imports: Iterable[Import], occupant: Path | None) -> tupl
     """装载一个独立的测试进程，注册明确范围内的 Win32 语义。"""
     emu = Emulator(command_line=r"C:\winemu\fixture.exe")
     emu.configure_volume("C:", 64 * 1024 * 1024)
+    emu.enable_wmi_inventory()
+    emu.enable_tpm_inventory()
     if occupant:
         emu.load(occupant)
     install_host_timers(emu)
@@ -421,7 +440,17 @@ def audit_item(emu: Emulator, item: int, entry: tuple[int, int]) -> ItemResult:
         status, error = "guest_error", str(failure)
     events, dropped = emu.take_events()
     apis = list(dict.fromkeys(event.name for event in events if event.kind == "api" and event.name))
-    return ItemResult(item=item, status=status, apis=apis, missing=missing, error=error, dropped_events=dropped)
+    device_results: dict[str, list[int]] = {}
+    for event in events:
+        if event.name is None or event.value is None:
+            continue
+        if (event.kind == "api_returned" and event.name in DEVICE_STATUS_APIS
+                or event.kind == "provider_status" and event.name.startswith("tpm2!")):
+            device_results.setdefault(event.name, []).append(event.value)
+    return ItemResult(
+        item=item, status=status, apis=apis, device_api_results=device_results,
+        missing=missing, error=error, dropped_events=dropped,
+    )
 
 
 def audit_items(dll: Path, imports: tuple[Import, ...], occupant: Path | None) -> list[ItemResult]:
@@ -450,6 +479,8 @@ def print_summary(results: list[ItemResult], report: Path | None) -> None:
     if report is not None:
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(json.dumps({
+            "total_items": len(results),
+            "returned_validation": "callback ABI",
             "counts": counts,
             "first_missing_apis": missing,
             "items": [asdict(item) for item in results],

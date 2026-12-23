@@ -119,6 +119,16 @@ pub enum GuestEvent {
         symbol: Symbol,
         address: u64,
     },
+    ApiReturned {
+        library: String,
+        symbol: Symbol,
+        address: u64,
+        value: u64,
+    },
+    ProviderStatus {
+        name: String,
+        value: u64,
+    },
     Breakpoint(u64),
     Interceptor {
         address: u64,
@@ -211,6 +221,7 @@ pub struct GuestRuntime {
     apartments: winemu_windows::com::Apartments,
     files: winemu_windows::files::Files,
     processes: winemu_windows::processes::Processes,
+    desktop: winemu_windows::ui::DesktopSession,
     pending_command: Option<command::PendingCommand>,
     environment: BTreeMap<String, String>,
     command_line: [u64; 2],
@@ -253,6 +264,7 @@ impl GuestRuntime {
             apartments: winemu_windows::com::Apartments::default(),
             files: winemu_windows::files::Files::default(),
             processes: winemu_windows::processes::Processes::default(),
+            desktop: winemu_windows::ui::DesktopSession::default(),
             pending_command: None,
             environment: BTreeMap::new(),
             command_line: [0; 2],
@@ -421,6 +433,26 @@ impl GuestRuntime {
             self.events.drain(..).collect(),
             std::mem::take(&mut self.events_dropped),
         )
+    }
+
+    /// 从 guest 停点记录脚本提供程序的协议结果。
+    ///
+    /// # Errors
+    /// 名称为空、超过 128 字节或当前没有脚本停点时返回输入错误。
+    pub fn record_provider_status(&mut self, name: &str, value: u64) -> Result<(), Error> {
+        if !matches!(
+            self.phase,
+            Phase::Api | Phase::Enter | Phase::Leave | Phase::Breakpoint
+        ) || name.is_empty()
+            || name.len() > 128
+        {
+            return Err(Error::Input("提供程序事件需要有效名称和脚本停点"));
+        }
+        self.record(GuestEvent::ProviderStatus {
+            name: name.into(),
+            value,
+        });
+        Ok(())
     }
 
     /// 发布带 guest 线程号的结构化观测事件。
@@ -650,7 +682,7 @@ impl GuestRuntime {
                     });
                     match target.route {
                         Route::Builtin(api) => match self.builtin(api)? {
-                            Effect::Return(value) => abi::return_to_caller(&mut self.cpu, value)?,
+                            Effect::Return(value) => self.return_from_api(address, value)?,
                             Effect::Continue => {}
                             Effect::Command => {
                                 self.phase = Phase::Command;
@@ -701,10 +733,11 @@ impl GuestRuntime {
     /// 完成 API 或 Interceptor 回调。入口替换值会沿同一返回路径触发 `on_leave`。
     pub fn complete_callback(&mut self, value: Option<u64>) -> Result<(), Error> {
         match self.phase {
-            Phase::Api => abi::return_to_caller(
-                &mut self.cpu,
-                value.ok_or(Error::Input("API hook 需要返回整数"))?,
-            )?,
+            Phase::Api => {
+                let address = self.cpu.reg(Register::RIP)?;
+                let value = value.ok_or(Error::Input("API hook 需要返回整数"))?;
+                self.return_from_api(address, value)?;
+            }
             Phase::Enter => {
                 if let Some(value) = value {
                     abi::return_to_caller(&mut self.cpu, value)?;
@@ -718,6 +751,22 @@ impl GuestRuntime {
             _ => return Err(Error::Input("当前没有待完成的脚本回调")),
         }
         self.phase = Phase::Running;
+        Ok(())
+    }
+
+    /// 返回同步 Win32 API 的结果，并记录 guest 实际收到的 RAX。
+    fn return_from_api(&mut self, address: u64, value: u64) -> Result<(), Error> {
+        let target = self
+            .apis
+            .route(address)
+            .ok_or(Error::UnknownTrap(address))?;
+        abi::return_to_caller(&mut self.cpu, value)?;
+        self.record(GuestEvent::ApiReturned {
+            library: target.library,
+            symbol: target.symbol,
+            address,
+            value,
+        });
         Ok(())
     }
 

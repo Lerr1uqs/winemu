@@ -115,7 +115,7 @@ struct PyEvent {
     kind: &'static str,
     address: Option<u64>,
     name: Option<String>,
-    value: Option<u32>,
+    value: Option<u64>,
     data: Option<Vec<u8>>,
 }
 
@@ -205,7 +205,7 @@ impl PyRuntime {
                         "module_loaded",
                         Some(module.base),
                         Some(module.name),
-                        Some(module.size),
+                        Some(u64::from(module.size)),
                     ),
                     GuestEvent::DllAttached(name) => ("dll_attached", None, Some(name), None),
                     GuestEvent::Api {
@@ -218,6 +218,20 @@ impl PyRuntime {
                         Some(format!("{library}!{symbol}")),
                         None,
                     ),
+                    GuestEvent::ApiReturned {
+                        library,
+                        symbol,
+                        address,
+                        value,
+                    } => (
+                        "api_returned",
+                        Some(address),
+                        Some(format!("{library}!{symbol}")),
+                        Some(value),
+                    ),
+                    GuestEvent::ProviderStatus { name, value } => {
+                        ("provider_status", None, Some(name), Some(value))
+                    }
                     GuestEvent::Breakpoint(address) => ("breakpoint", Some(address), None, None),
                     GuestEvent::Interceptor { address, entering } => (
                         if entering {
@@ -229,20 +243,24 @@ impl PyRuntime {
                         None,
                         None,
                     ),
-                    GuestEvent::ThreadCreated(id) => ("thread_created", None, None, Some(id)),
+                    GuestEvent::ThreadCreated(id) => {
+                        ("thread_created", None, None, Some(u64::from(id)))
+                    }
                     GuestEvent::ThreadSwitched { from, .. } => {
-                        ("thread_switched", None, None, Some(from))
+                        ("thread_switched", None, None, Some(u64::from(from)))
                     }
                     GuestEvent::ThreadExited { code, .. } => {
-                        ("thread_exited", None, None, Some(code))
+                        ("thread_exited", None, None, Some(u64::from(code)))
                     }
-                    GuestEvent::ProcessExited(code) => ("process_exited", None, None, Some(code)),
+                    GuestEvent::ProcessExited(code) => {
+                        ("process_exited", None, None, Some(u64::from(code)))
+                    }
                     GuestEvent::Output {
                         stream,
                         data: bytes,
                     } => {
                         data = Some(bytes);
-                        ("output", None, None, Some(stream))
+                        ("output", None, None, Some(u64::from(stream)))
                     }
                 };
                 PyEvent {
@@ -256,6 +274,11 @@ impl PyRuntime {
             })
             .collect();
         (records, dropped)
+    }
+
+    /// 记录脚本提供程序发出的结构化协议状态。
+    fn record_provider_status(&mut self, name: &str, value: u64) -> PyResult<()> {
+        self.0.record_provider_status(name, value).map_err(project)
     }
 
     /// 分配用户缓冲区。

@@ -2,8 +2,11 @@
 
 use std::collections::BTreeMap;
 use winemu_windows::{
+    firmware::FirmwareTable,
+    network::AdapterInventory,
     shell::{Folder, combine_path},
     system::{MemoryStatus, SystemInfo, SystemInfoArgs, TimeZoneInformation},
+    ui::{DisplayDevice, KEYBOARD_LAYOUT, THREAD_DESKTOP},
 };
 use zerocopy::IntoBytes;
 
@@ -88,6 +91,20 @@ impl ApiRegistry {
         for &(name, builtin) in Builtin::SHLWAPI_EXPORTS {
             registry.register(
                 "shlwapi.dll",
+                Symbol::Name(name.into()),
+                Route::Builtin(builtin),
+            )?;
+        }
+        for &(name, builtin) in Builtin::USER32_EXPORTS {
+            registry.register(
+                "user32.dll",
+                Symbol::Name(name.into()),
+                Route::Builtin(builtin),
+            )?;
+        }
+        for &(name, builtin) in Builtin::IPHELPER_EXPORTS {
+            registry.register(
+                "iphlpapi.dll",
                 Symbol::Name(name.into()),
                 Route::Builtin(builtin),
             )?;
@@ -337,6 +354,14 @@ impl GuestRuntime {
             Builtin::FileAttributesEx(wide) => self.file_attributes(wide, true)?,
             Builtin::DirectoryCreate(wide) => self.directory_create(wide)?,
             Builtin::DiskSpace(wide) => self.disk_space(wide)?,
+            Builtin::FirmwareTable => self.firmware_table()?,
+            Builtin::DisplayDevices => self.display_device()?,
+            Builtin::KeyboardLayouts => self.keyboard_layouts()?,
+            Builtin::AdapterAddresses => self.adapter_addresses()?,
+            Builtin::ThreadDesktop
+            | Builtin::OpenInputDesktop
+            | Builtin::CloseDesktop
+            | Builtin::UserObjectInfo => self.desktop_api(api)?,
             Builtin::TaskMemoryAlloc => self.heap_api(Builtin::Malloc)?,
             Builtin::TaskMemoryFree => {
                 self.heap_api(Builtin::Free)?;
@@ -701,6 +726,145 @@ impl GuestRuntime {
                 Ok(0)
             }
         }
+    }
+
+    /// 按 Windows 两段调用约定返回固件表的大小或字节。
+    fn firmware_table(&mut self) -> Result<u64, Error> {
+        let table = match FirmwareTable::query(dword(self.win_arg(0)?), dword(self.win_arg(1)?)) {
+            Ok(table) => table,
+            Err(code) => {
+                self.set_last_error(code)?;
+                return Ok(0);
+            }
+        };
+        let output = self.win_arg(2)?;
+        let capacity = dword(self.win_arg(3)?);
+        let required = table.required_size();
+        if output != 0 {
+            if capacity < required {
+                self.set_last_error(122)?; // ERROR_INSUFFICIENT_BUFFER
+            } else {
+                self.write(output, &table.bytes())?;
+            }
+        }
+        Ok(u64::from(required))
+    }
+
+    /// 从 guest 虚拟显示清单枚举适配器或者指定适配器下的显示器。
+    fn display_device(&mut self) -> Result<u64, Error> {
+        let name = self.win_arg(0)?;
+        let index = dword(self.win_arg(1)?);
+        let output = self.win_arg(2)?;
+        let flags = dword(self.win_arg(3)?);
+        if output == 0 || flags & !1 != 0 {
+            self.set_last_error(87)?;
+            return Ok(0);
+        }
+        let mut size = [0; 4];
+        self.read(output, &mut size)?;
+        if u32::from_le_bytes(size) as usize != size_of::<DisplayDevice>() {
+            self.set_last_error(87)?;
+            return Ok(0);
+        }
+        let adapter = (name != 0).then(|| self.string(name, true)).transpose()?;
+        let Some(device) = DisplayDevice::enumerate(adapter.as_deref(), index, flags & 1 != 0)
+        else {
+            return Ok(0);
+        };
+        self.write(output, device.as_bytes())?;
+        Ok(1)
+    }
+
+    /// 返回当前输入区域的数量或把预装标识写入调用方数组。
+    fn keyboard_layouts(&mut self) -> Result<u64, Error> {
+        let capacity = i32::from_le_bytes(dword(self.win_arg(0)?).to_le_bytes());
+        let output = self.win_arg(1)?;
+        if capacity < 0 || (capacity > 0 && output == 0) {
+            self.set_last_error(87)?;
+            return Ok(0);
+        }
+        if capacity > 0 {
+            self.write(output, &KEYBOARD_LAYOUT.to_le_bytes())?;
+        }
+        Ok(1)
+    }
+
+    /// 调度本地虚拟桌面的线程映射、打开和关闭。
+    fn desktop_api(&mut self, api: Builtin) -> Result<u64, Error> {
+        let argument = self.win_arg(0)?;
+        let result = match api {
+            Builtin::ThreadDesktop if self.scheduler.has_thread(dword(argument)) => {
+                Ok(THREAD_DESKTOP)
+            }
+            Builtin::ThreadDesktop => Err(87),
+            Builtin::OpenInputDesktop => {
+                let inherit = dword(self.win_arg(1)?) != 0;
+                let access = dword(self.win_arg(2)?);
+                self.desktop.open(dword(argument), inherit, access)
+            }
+            Builtin::CloseDesktop if self.desktop.close(argument) => Ok(1),
+            Builtin::CloseDesktop => Err(6),
+            Builtin::UserObjectInfo => return self.user_object_info(argument),
+            _ => unreachable!("桌面路由在入口限制 API 枚举"),
+        };
+        match result {
+            Ok(value) => Ok(value),
+            Err(code) => {
+                self.set_last_error(code)?;
+                Ok(0)
+            }
+        }
+    }
+
+    /// 按字节长度将桌面的名称或者类型写入用户缓冲区。
+    fn user_object_info(&mut self, handle: u64) -> Result<u64, Error> {
+        let text = match self.desktop.information(handle, dword(self.win_arg(1)?)) {
+            Ok(text) => text,
+            Err(code) => {
+                self.set_last_error(code)?;
+                return Ok(0);
+            }
+        };
+        let output = self.win_arg(2)?;
+        let capacity = dword(self.win_arg(3)?);
+        let length = self.win_arg(4)?;
+        let bytes = text_bytes(text, true);
+        let size = u32::try_from(bytes.len()).expect("guest 桌面元数据长度固定");
+        if length != 0 {
+            self.write(length, &size.to_le_bytes())?;
+        }
+        if output == 0 || capacity < size {
+            self.set_last_error(122)?;
+            return Ok(0);
+        }
+        self.write(output, &bytes)?;
+        Ok(1)
+    }
+
+    /// 枚举 guest 自己的回环设备，并按 IP Helper 协议处理所需长度。
+    fn adapter_addresses(&mut self) -> Result<u64, Error> {
+        let output = self.win_arg(3)?;
+        let length = self.win_arg(4)?;
+        if self.win_arg(2)? != 0 || length == 0 {
+            return Ok(87);
+        }
+        let inventory =
+            match AdapterInventory::query(dword(self.win_arg(0)?), dword(self.win_arg(1)?)) {
+                Ok(inventory) => inventory,
+                Err(code) => return Ok(u64::from(code)),
+            };
+        let mut capacity = [0; 4];
+        self.read(length, &mut capacity)?;
+        let required = inventory.required_size();
+        self.write(length, &required.to_le_bytes())?;
+        if output == 0 || u32::from_le_bytes(capacity) < required {
+            return Ok(111); // ERROR_BUFFER_OVERFLOW
+        }
+        output
+            .checked_add(u64::from(required))
+            .ok_or(Error::Input("适配器缓冲区地址超出范围"))?;
+        self.write(output, &inventory.bytes(output))?;
+        Ok(0)
     }
 
     /// 在 guest 的虚拟文件系统中新建目录。

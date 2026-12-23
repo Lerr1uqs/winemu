@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from struct import pack, unpack
 
 import pytest
 
@@ -22,6 +23,163 @@ def pe_images(tmp_path_factory: pytest.TempPathFactory) -> Path:
         check=True,
     )
     return output
+
+
+def test_wmi_executable_uses_shared_guest_inventory(pe_images: Path) -> None:
+    """[TEST] 原生 EXE 经 COM vtable 查询，检查 VARIANT、枚举和配置回读。"""
+    emu = Emulator(environment={"SYSTEMROOT": r"D:\WinEmu Test"})
+    emu.enable_wmi_inventory()
+    executable = emu.load(pe_images / "wmi.exe")
+    assert emu.run(executable) == 0
+
+
+def test_virtual_firmware_reports_size_and_bounded_contents() -> None:
+    """[TEST] 固件查询按缓冲区协议工作，且虚拟表有正确的记录边界。"""
+    emu = Emulator()
+    query = emu.resolve("kernel32.dll", "GetSystemFirmwareTable")
+    last_error = emu.resolve("kernel32.dll", "GetLastError")
+    provider = int.from_bytes(b"RSMB", "big")
+    size = emu.call(query, provider, 0, 0, 0)
+    assert 8 < size < 4096
+
+    output = emu.allocate(size + 1)
+    guard = b"\xa5" * (size + 1)
+    emu.write(output, guard)
+    assert emu.call(query, provider, 0, output, size - 1) == size
+    assert emu.call(last_error) == 122
+    assert emu.read(output, size + 1) == guard
+    assert emu.call(query, int.from_bytes(b"ACPI", "big"), 0, output, size) == 0
+    assert emu.call(last_error) == 50
+    assert emu.call(query, provider, 1, output, size) == 0
+    assert emu.call(last_error) == 1168
+
+    assert emu.call(query, provider, 0, output, size) == size
+    header = emu.read(output, 8)
+    assert header[:4] == bytes((0, 2, 8, 0))
+    assert int.from_bytes(header[4:], "little") == size - 8
+    table = emu.read(output + 8, size - 8)
+    assert table[:2] == bytes((0, 24))
+    assert table[table[1]:] == b"WinEmu\0Virtual\0\0\x7f\x04\xff\xff\0\0"
+    assert emu.read(output + size, 1) == b"\xa5"
+
+
+def test_tpm_context_capability_and_bounded_responses() -> None:
+    """[TEST] 验证 TBS 句柄、长度约定和虚拟 TPM 设备分页协议。"""
+    emu = Emulator()
+    emu.enable_tpm_inventory()
+    create = emu.resolve("tbs.dll", "Tbsi_Context_Create")
+    submit = emu.resolve("tbs.dll", "Tbsip_Submit_Command")
+    close = emu.resolve("tbs.dll", "Tbsip_Context_Close")
+    info = emu.resolve("tbs.dll", "Tbsi_GetDeviceInfo")
+    buffer = emu.allocate(128)
+    length, output = buffer + 32, buffer + 64
+    assert emu.call(info, 16, output) == 0
+    assert unpack("<IIII", emu.read(output, 16)) == (2, 2, 0, 0)
+
+    emu.write(buffer, pack("<II", 2, 4))
+    assert emu.call(create, buffer, output) == 0
+    (handle,) = unpack("<Q", emu.read(output, 8))
+    emu.write(buffer, pack(">HIIIII", 0x8001, 22, 0x17A, 6, 0x105, 1))
+    emu.write(length, pack("<I", 26))
+    emu.write(output, b"\xa5" * 28)
+    assert emu.call(submit, handle, 0, 200, buffer, 22, output, length) == 0x80284005
+    assert unpack("<I", emu.read(length, 4)) == (27,)
+    assert emu.read(output, 28) == b"\xa5" * 28
+
+    assert emu.call(submit, handle, 0, 200, buffer, 22, output, length) == 0
+    assert unpack(">HIIBIIII", emu.read(output, 27)) == (
+        0x8001, 27, 0, 1, 6, 1, 0x105, int.from_bytes(b"WEMU", "big"),
+    )
+    assert emu.read(output + 27, 1) == b"\xa5"
+    emu.write(buffer, pack(">HII", 0x8001, 10, 0x7FFFFFFF))
+    assert emu.call(submit, handle, 0, 200, buffer, 10, output, length) == 0
+    assert unpack(">HII", emu.read(output, 10)) == (0x8001, 10, 0x143)
+    assert emu.call(close, handle) == 0
+    assert emu.call(submit, handle, 0, 200, buffer, 10, output, length) == 0x80284004
+    events, dropped = emu.take_events()
+    assert dropped == 0
+    assert [(event.name, event.value) for event in events if event.kind == "provider_status"] == [
+        ("tpm2!0x17a", 0), ("tpm2!0x7fffffff", 0x143),
+    ]
+
+
+def test_guest_display_and_keyboard_inventory() -> None:
+    """[TEST] 按设备名称查找虚拟显示器，并检查两种枚举的缓冲区边界。"""
+    emu = Emulator()
+    displays = emu.resolve("user32.dll", "EnumDisplayDevicesW")
+    keyboards = emu.resolve("user32.dll", "GetKeyboardLayoutList")
+    output = emu.allocate(1024)
+    emu.write(output, pack("<I", 840) + b"\xa5" * 837)
+    assert emu.call(displays, 0, 0, output, 0) == 1
+    adapter_name = emu.read(output + 4, 64)
+    assert adapter_name.decode("utf-16-le").rstrip("\0") == r"\\.\DISPLAY1"
+    assert emu.read(output + 840, 1) == b"\xa5"
+    query = output + 896
+    emu.write(query, adapter_name)
+    assert emu.call(displays, query, 0, output, 1) == 1
+    assert emu.read(output + 68, 256).decode("utf-16-le").rstrip("\0") == "WinEmu Virtual Monitor"
+    assert r"WINEMU#VIRTUAL_MONITOR" in emu.read(output + 328, 256).decode("utf-16-le")
+    assert emu.call(displays, query, 1, output, 1) == 0
+    assert emu.call(displays, query, 0, output, 2) == 0
+
+    assert emu.call(keyboards, 0, 0) == 1
+    emu.write(output, b"\xa5" * 16)
+    assert emu.call(keyboards, 2, output) == 1
+    assert emu.read(output, 16) == pack("<Q", 0x04090409) + b"\xa5" * 8
+    assert emu.call(keyboards, 0xFFFFFFFF, output) == 0
+
+
+def test_desktop_handles_share_guest_name_and_respect_ownership() -> None:
+    """[TEST] 查询桌面短缓冲区，区分线程借用、独立打开和已经关闭的句柄。"""
+    emu = Emulator()
+    thread_desktop = emu.resolve("user32.dll", "GetThreadDesktop")
+    open_desktop = emu.resolve("user32.dll", "OpenInputDesktop")
+    close = emu.resolve("user32.dll", "CloseDesktop")
+    info = emu.resolve("user32.dll", "GetUserObjectInformationW")
+    thread_id = emu.call(emu.resolve("kernel32.dll", "GetCurrentThreadId"))
+    last_error = emu.resolve("kernel32.dll", "GetLastError")
+    borrowed = emu.call(thread_desktop, thread_id)
+    handle = emu.call(open_desktop, 0, 0, 1)
+    assert borrowed and handle and borrowed != handle
+    assert emu.call(open_desktop, 0, 0, 0x08) == 0
+    assert emu.call(last_error) == 5
+    assert emu.call(close, borrowed) == 0
+    output = emu.allocate(128)
+    assert emu.call(info, handle, 2, 0, 0, output) == 0
+    assert emu.call(last_error) == 122
+    (size,) = unpack("<I", emu.read(output, 4))
+    for desktop in (borrowed, handle):
+        assert emu.call(info, desktop, 2, output + 4, size, 0) == 1
+        assert emu.read(output + 4, size).decode("utf-16-le") == "WinEmu Desktop\0"
+    assert emu.call(close, handle) == 1
+    assert emu.call(info, handle, 2, output + 4, size, 0) == 0
+    assert emu.call(last_error) == 6
+
+
+def test_ip_helper_returns_guest_relative_adapter_chain() -> None:
+    """[TEST] 验证 IP Helper 的双阶段缓冲区及其中的回环地址和前缀链。"""
+    emu = Emulator()
+    adapters = emu.resolve("iphlpapi.dll", "GetAdaptersAddresses")
+    length = emu.allocate(4)
+    assert emu.call(adapters, 0, 0x10, 0, 0, length) == 111
+    (size,) = unpack("<I", emu.read(length, 4))
+    output = emu.allocate(size + 1)
+    emu.write(output + size, b"\xa5")
+    assert emu.call(adapters, 0, 0x10, 0, output, length) == 0
+    assert unpack("<IIQ", emu.read(output, 16)) == (448, 1, 0)
+    (address_entry,) = unpack("<Q", emu.read(output + 24, 8))
+    (prefix_entry,) = unpack("<Q", emu.read(output + 176, 8))
+    for entry, size_of_entry, last_octet in ((address_entry, 64, 1), (prefix_entry, 40, 0)):
+        assert output <= entry <= output + size - size_of_entry
+        assert unpack("<I4xQ", emu.read(entry, 16)) == (size_of_entry, 0)
+        address, sockaddr_size = unpack("<QI", emu.read(entry + 16, 12))
+        assert sockaddr_size == 16 and output <= address <= output + size - sockaddr_size
+        assert emu.read(address, 8) == bytes((2, 0, 0, 0, 127, 0, 0, last_octet))
+    assert emu.read(output + size, 1) == b"\xa5"
+    assert emu.call(adapters, 23, 0, 0, output, length) == 232
+    assert emu.call(adapters, 2, 0x21, 0, output, length) == 0
+    assert emu.read(output + 24, 8) == bytes(8)
+    assert emu.read(output + 72, 8) == bytes(8)
 
 
 def test_windows_process(pe_images: Path) -> None:
@@ -88,6 +246,11 @@ def test_windows_process(pe_images: Path) -> None:
         "leaf.dll", "bridge.dll", "tls_fixture.dll", "dynamic.dll",
     ]
     assert any(event.kind == "thread_switched" for event in events)
+    score_address = emu.resolve("script-shim.dll", "Score")
+    assert {
+        event.thread for event in events
+        if event.kind == "api_returned" and event.address == score_address
+    } == api_threads
     assert [event.value for event in events if event.kind == "process_exited"] == [42]
     assert [(event.value, event.data) for event in events if event.kind == "output"] == [(1, b"guest OK")]
 

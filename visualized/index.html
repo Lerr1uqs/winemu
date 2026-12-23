@@ -91,13 +91,26 @@
 </details>
 
 <details>
+  <summary>虚拟设备清单</summary>
+  <section>
+    <dl>
+      <dt>WMI</dt><dd>PE 经 <code>IWbemLocator</code> 连接本地清单，<code>ExecQuery</code> 通过 guest Win32 API 取电脑名、CPU 和系统目录，再用 COM 枚举和 VARIANT 交给 PE。</dd>
+      <dt>固件</dt><dd>Rust 把 WinEmu 虚拟 BIOS 记录编码成 <code>RawSMBIOSData</code>。guest 先探测所需字节，再提供缓冲区读取。</dd>
+      <dt>TPM 清单</dt><dd>TBS 上下文保存在当前 guest。测试设备对 <code>TPM2_GetCapability</code> 返回分页的虚拟属性。</dd>
+      <dt>显示与输入</dt><dd>虚拟显示适配器及其显示器由 <code>EnumDisplayDevicesW</code> 枚举。输入区域来自预装的 en-US 布局，线程绑定到 WinEmu 的同一虚拟桌面。</dd>
+      <dt>网络清单</dt><dd><code>GetAdaptersAddresses</code> 在调用者缓冲区内组装虚拟 IPv4 回环设备、单播地址和前缀。</dd>
+    </dl>
+  </section>
+</details>
+
+<details>
   <summary>观测和测试</summary>
   <section>
     <dl>
       <dt>断点</dt><dd>在指令执行前停下，脚本可读寄存器和 guest 内存。</dd>
       <dt>Interceptor</dt><dd>执行有整数和指针参数的原生函数，观察或替换返回值。</dd>
       <dt>Trace</dt><dd>按地址范围收集实际执行的指令地址、长度和线程号。</dd>
-      <dt>Event</dt><dd>收集模块装载、API、断点、线程、标准输出和退出码。</dd>
+      <dt>Event</dt><dd>收集模块装载、API 入口和同步返回值、断点、线程、标准输出和退出码。</dd>
       <dt>验收</dt><dd>现场构建多 DLL 的 Windows PE 样本，并支持对真实 Windows ntdll.dll 运行可选用例。</dd>
     </dl>
   </section>

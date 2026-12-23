@@ -1,4 +1,4 @@
-"""通过 guest DLL 的 DllGetClassObject 执行进程内 COM 激活。"""
+"""装配 guest DLL 和脚本环境提供的进程内 COM 类。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,9 @@ from uuid import UUID
 from ._winemu import WinEmuError
 
 if TYPE_CHECKING:
-    from . import CallContext, Emulator, Module
+    from collections.abc import Callable
+
+    from . import CallContext, Emulator
 
 _IID_CLASS_FACTORY = UUID("00000001-0000-0000-c000-000000000046").bytes_le
 
@@ -19,15 +21,17 @@ class ComServers:
     def __init__(self, emulator: Emulator):
         """绑定同一进程的 guest 内存和执行入口。"""
         self._emulator = emulator
-        self._factories: dict[bytes, int] = {}
+        self._factories: dict[bytes, int | Callable[[CallContext, bytes, int], int]] = {}
+        for library in ("ole32.dll", "combase.dll"):
+            self._emulator.hook_api(library, "CoCreateInstance")(self._create_instance)
 
-    def register(self, clsid: UUID, module: Module | str) -> None:
-        """登记真实 DLL 导出的类工厂，并安装 CoCreateInstance 路由。"""
-        address = self._emulator.resolve(module, "DllGetClassObject")
-        if not self._factories:
-            for library in ("ole32.dll", "combase.dll"):
-                self._emulator.hook_api(library, "CoCreateInstance")(self._create_instance)
-        self._factories[clsid.bytes_le] = address
+    def register(self, clsid: UUID, factory: int) -> None:
+        """登记真实 DLL 导出的类工厂地址。"""
+        self._factories[clsid.bytes_le] = factory
+
+    def register_provider(self, clsid: UUID, factory: Callable[[CallContext, bytes, int], int]) -> None:
+        """登记由 WinEmu 环境提供的本地 COM 类。"""
+        self._factories[clsid.bytes_le] = factory
 
     def _create_instance(self, context: CallContext) -> int:
         """按 COM ABI 调用类工厂，创建实例后释放临时工厂引用。"""
@@ -40,6 +44,8 @@ class ComServers:
         library_factory = self._factories.get(context.read(clsid, 16))
         if library_factory is None or not scope & 1:
             return 0x80040154
+        if callable(library_factory):
+            return library_factory(context, context.read(iid, 16), output)
         temporary = self._emulator.allocate(24)
         try:
             context.write(temporary, _IID_CLASS_FACTORY)

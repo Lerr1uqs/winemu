@@ -11,6 +11,8 @@ from uuid import UUID
 
 from ._winemu import EventRecord, Instruction, Module, NativeRuntime, StopKind, WinEmuError
 from .com import ComServers
+from .tpm import TpmInventory
+from .wmi import WmiInventory
 
 PathArg: TypeAlias = str | PathLike[str]
 Symbol: TypeAlias = str | int
@@ -115,6 +117,10 @@ class CallContext:
         """将补环境结果写入 guest。"""
         self._native.write(address, data)
 
+    def record_provider_status(self, name: str, value: int) -> None:
+        """将回调内的设备或协议状态写入当前 guest 线程的事件流。"""
+        self._native.record_provider_status(name, value)
+
 
 ApiHook: TypeAlias = Callable[[CallContext], int]
 BreakHook: TypeAlias = Callable[[CallContext], None]
@@ -202,6 +208,8 @@ class Emulator:
         self._apis: list[ApiHook] = []
         self._command: Callable[[CommandRequest], CommandResult] | None = None
         self._com: ComServers | None = None
+        self._tpm: TpmInventory | None = None
+        self._wmi: WmiInventory | None = None
         self._breakpoints: dict[int, BreakHook] = {}
         self.interceptor = Interceptor(self._native)
         for directory in dll_dirs:
@@ -262,9 +270,22 @@ class Emulator:
 
     def register_com_server(self, clsid: UUID, module: Module | str) -> None:
         """从真实 guest DLL 注册进程内 COM 类。"""
+        address = self.resolve(module, "DllGetClassObject")
         if self._com is None:
             self._com = ComServers(self)
-        self._com.register(clsid, module)
+        self._com.register(clsid, address)
+
+    def enable_wmi_inventory(self) -> None:
+        """启用只读的 ROOT\\CIMV2 guest 清单，装载调用方 DLL 前调用。"""
+        if self._wmi is None:
+            if self._com is None:
+                self._com = ComServers(self)
+            self._wmi = WmiInventory(self, self._com)
+
+    def enable_tpm_inventory(self) -> None:
+        """装载 DLL 前启用 WinEmu 虚拟 TPM 2.0 的只读设备清单。"""
+        if self._tpm is None:
+            self._tpm = TpmInventory(self)
 
     def intercept_commands(
         self, callback: Callable[[CommandRequest], CommandResult],

@@ -121,6 +121,13 @@ impl Scheduler {
         })
     }
 
+    /// 判断指定线程是否仍有可查询的 guest 桌面。
+    pub(crate) fn has_thread(&self, id: u32) -> bool {
+        self.threads
+            .get(&id)
+            .is_some_and(|thread| !matches!(thread.state, State::Exited(_)))
+    }
+
     /// 将 guest HANDLE 映射到有效的线程。
     pub(crate) fn thread_from_handle(&self, handle: u64) -> Option<u32> {
         let id = u32::try_from(handle.checked_sub(0x1000_0000)?).ok()?;

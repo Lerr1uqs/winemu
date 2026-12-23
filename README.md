@@ -103,13 +103,31 @@ def command(request: CommandRequest) -> CommandResult:
 
 Tool Help 的进程和线程快照取自调度器。进程查询只解析 WinEmu 自己的进程句柄，`ReadProcessMemory` 读取实际映射且可读的 guest 页。电脑名称和静态 UTC 时区来自虚拟 Windows，`GlobalMemoryStatusEx` 统计 guest 分配池的预留与提交。用 `emu.configure_volume("C:", capacity)` 为虚拟盘设置真实挂载配额，`GetDiskFreeSpaceEx` 根据已挂载字节报告剩余空间。SDK 用例的 C 盘配额为 64 MiB。
 
+### 虚拟设备清单
+
+```python
+from winemu import Emulator
+
+emu = Emulator(environment={"SYSTEMROOT": r"D:\WinEmu"})
+emu.enable_wmi_inventory()
+emu.enable_tpm_inventory()
+```
+
+- WMI 支持本地 `ROOT\CIMV2` 的只读 `SELECT … FROM …` 和数字等值过滤。可查询虚拟计算机、系统目录、主板、机箱、磁盘和内存清单。`SYSTEMROOT` 同时影响 WMI 和 `GetSystemDirectoryW`。WMI COM 对象支持引用计数、枚举和属性 VARIANT，OLE Automation 的字符串和 VARIANT 接口支持名称与序号导入。
+- `GetSystemFirmwareTable` 的 `RSMB` 表报告 WinEmu 虚拟 BIOS，遵循探测长度和短缓冲区重试约定。固件、电脑名称和 WMI 使用虚拟机自身的标识。
+- TPM 清单支持 TBS 上下文、设备版本和 `TPM2_GetCapability` 的固定属性查询。测试设备厂商标识为 `WEMU`，其它 TPM 指令按协议返回错误。
+- `EnumDisplayDevicesW` 提供虚拟显示适配器和显示器，`GetKeyboardLayoutList` 提供预装的 en-US 输入区域。
+- 本地桌面提供只读句柄、线程桌面查询和名称回读，用 `CloseDesktop` 释放应用打开的句柄。
+- `GetAdaptersAddresses` 枚举 WinEmu 的 IPv4 回环设备，按标志提供地址和前缀链表。
+- `cases/turing_sdk.py --items --report build/turing-items.json` 逐项执行资产中的原生回调，记录缺少的 API、设备 API 返回值及 TPM 指令状态。`returned` 表示原生回调按 ABI 返回，业务结果需要单独验证。
+
 ## 支持范围
 
 - PE32+ AMD64 用户态 EXE/DLL。支持基址冲突后的 DIR64 修正、静态导入的多 DLL 装载、导出转发、静态 TLS 和 DLL 初始化。默认从目标目录、`dll_dirs` 和 `system32` 查找 DLL。
 - Win32 API 首批实现覆盖进程身份、命令行、环境变量、模块句柄和动态装载、线程调度和等待、COM apartment 初始化、页分配、堆的基本分配、注册表、只读文件和标准输出。A 版字符串按 UTF-8 投影，W 版按 UTF-16LE 投影。
 - 线程在一个宿主线程内按指令时间片调度，使用独立的栈、TEB、LastError 和 TLS。当前支持线程句柄等待、`Sleep` 和有限超时。
 - 静态加载遇到缺失导入会给出 DLL 和符号名。普通 DLL 可用 Python 补环境或从已配置的目录取得。真实系统库已验收的路径是 System32 的 `ntdll.dll!RtlCompareMemory`。
-- 当前尚缺完整 NT syscall、SEH/unwind、延迟导入、API-set 的按导入者覆盖、PEB 模块链表、GUI、系统 COM 服务（包括 WMI）及完整 Windows API 覆盖。调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。页保护实现覆盖显式分配区间，Win32 的虚拟内存、文件和注册表 API 是子集。
+- 当前尚缺完整 NT syscall、SEH/unwind、延迟导入、API-set 的按导入者覆盖、PEB 模块链表、GUI 和完整 Windows API 覆盖。系统 COM 服务当前覆盖进程内类和本地 WMI 清单。调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。页保护实现覆盖显式分配区间，Win32 的虚拟内存、文件和注册表 API 是子集。
 - 验收宿主为 Linux/WSL。Windows 和 macOS 宿主的发行构建与验证仍待完成。
 
 [设计说明](design.md) · [结构和执行流程](visualized/index.html)

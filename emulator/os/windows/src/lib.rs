@@ -3,11 +3,14 @@
 pub mod apiset;
 pub mod com;
 pub mod files;
+pub mod firmware;
+pub mod network;
 pub mod processes;
 pub mod registry;
 pub mod shell;
 pub mod snapshot;
 pub mod system;
+pub mod ui;
 
 use zerocopy::{
     Immutable, IntoBytes,
@@ -126,6 +129,14 @@ pub enum Builtin {
     LegacyFolder(bool),
     SystemInfo,
     MemoryStatus,
+    FirmwareTable,
+    DisplayDevices,
+    KeyboardLayouts,
+    AdapterAddresses,
+    ThreadDesktop,
+    OpenInputDesktop,
+    CloseDesktop,
+    UserObjectInfo,
     ComputerName(bool),
     TimeZoneInformation,
     WindowsDirectory(bool),
@@ -226,12 +237,23 @@ impl Builtin {
         ("RegSetValueExW", Self::RegistrySet(true)),
         ("RegCloseKey", Self::RegistryClose),
     ];
+    pub const USER32_EXPORTS: &'static [(&'static str, Self)] = &[
+        ("EnumDisplayDevicesW", Self::DisplayDevices),
+        ("GetKeyboardLayoutList", Self::KeyboardLayouts),
+        ("GetThreadDesktop", Self::ThreadDesktop),
+        ("OpenInputDesktop", Self::OpenInputDesktop),
+        ("CloseDesktop", Self::CloseDesktop),
+        ("GetUserObjectInformationW", Self::UserObjectInfo),
+    ];
+    pub const IPHELPER_EXPORTS: &'static [(&'static str, Self)] =
+        &[("GetAdaptersAddresses", Self::AdapterAddresses)];
     pub const EXPORTS: &'static [(&'static str, Self)] = &[
         ("GetCurrentProcessId", Self::ProcessId),
         ("GetCurrentProcess", Self::CurrentProcess),
         ("GetSystemInfo", Self::SystemInfo),
         ("GetNativeSystemInfo", Self::SystemInfo),
         ("GlobalMemoryStatusEx", Self::MemoryStatus),
+        ("GetSystemFirmwareTable", Self::FirmwareTable),
         ("GetComputerNameExA", Self::ComputerName(false)),
         ("GetComputerNameExW", Self::ComputerName(true)),
         ("GetTimeZoneInformation", Self::TimeZoneInformation),

@@ -10,7 +10,7 @@ use zerocopy::{
 };
 
 use crate::{
-    Error, GuestEvent, GuestRuntime, Phase, abi,
+    Error, GuestEvent, GuestRuntime, Phase, Register,
     windows::{Effect, dword},
 };
 
@@ -194,7 +194,7 @@ impl GuestRuntime {
                 33
             }
         };
-        abi::return_to_caller(&mut self.cpu, value)?;
+        self.return_from_api(self.cpu.reg(Register::RIP)?, value)?;
         self.phase = Phase::Running;
         Ok(())
     }

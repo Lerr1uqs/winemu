@@ -22,8 +22,16 @@ WinEmu 将 PE 装载、机器执行和 Windows 进程模型分成独立的 Rust 
 - `Scheduler` 按线程号循环调度，默认时间片为 1000 指令。不同线程有独立的 CPU context、栈和 TEB。等待使用虚拟毫秒时间。没有就绪线程时推进到最近计时器，有无限等待且没有可触发的条件时报出死锁。
 - `Process` 的 PEB、TEB 前缀由 `zerocopy` 写入。静态 TLS 模板由 loader 安装到每个线程，索引和 TLS 向量通过 guest 内存提供给真实编译代码。线程创建和退出会派发已初始化模块的 TLS 与 DLL 线程通知。
 - `Memory` 维护用户分配范围及页状态，供 Python 和 Win32 VirtualAlloc/VirtualProtect/VirtualFree 共享。文件、环境变量和注册表均为 runtime 自身的状态。文件字节由脚本显式挂载，标准输出产生带字节内容的事件。
-- `EventRecord` 保存模块活动、API、断点、Interceptor、线程调度、进程退出和输出。指令 trace 另有地址过滤和容量限制。
+- `EventRecord` 保存模块活动、API 入口和同步返回、断点、Interceptor、线程调度、进程退出和输出。同步 API 返回事件携带原始 64 位 RAX，`CallContext.record_provider_status` 用于设备协议状态。指令 trace 另有地址过滤和容量限制。
+
+### Virtual device inventory
+
+- `Emulator.enable_wmi_inventory()` 为本地 COM 激活登记 `WbemLocator`。IUnknown 引用由 Python 对象表持有，原生 PE 通过 guest 内存中的 vtable 派发。WQL 查询产生只读行，属性使用 x64 VARIANT 暴露。查询名称、CPU 和目录时用 `CallContext.call` 执行已有 Win32 API，配置通过同一 guest 路径生效。
+- `FirmwareTable::query(provider, id)` 解析 RSMB provider 和唯一的表 ID。`GuestRuntime` 根据调用方地址和容量决定返回长度或写入 `RawSMBIOSData`。表包含虚拟 BIOS 和表尾记录。
+- `Emulator.enable_tpm_inventory()` 发布当前进程的 TBS 句柄。提交时验证 TBS 参数及大端 TPM 头，固定属性按 TPM property ID 分页。`Tbsip_Submit_Command` 分别报告传输错误与测试设备返回的 TPM 错误码。
 
 ### Verification
 
 `scripts/full_test.py` 走正常 PyO3 安装及 Rust workspace 测试路径。C fixture 由 Clang 和 LLD 现场编译。组合用例验证冲突基址、按序号和转发导入、嵌套 DllMain、每线程静态 TLS、注册表缓冲区重试、文件游标、页保护和多线程退出。在 API hook 中嵌套调用原生分配函数，断言外层寄存器、栈参数和返回后的内存。可选系统库用例通过真实 Windows `ntdll.dll` 的导出执行机器码。
+
+原生 WMI fixture 验证 COM 激活、代理参数回读、错误类、枚举结束、BSTR 释放，以及 `SYSTEMROOT` 在 WMI 行中的实际值。固件和 TBS 测试验证长度探测、短缓冲区保护、返回结构和关闭后的句柄错误。
