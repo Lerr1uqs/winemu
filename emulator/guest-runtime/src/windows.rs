@@ -1,6 +1,11 @@
 //! Win32 API 注册表及其与 guest ABI 的装配。
 
 use std::collections::BTreeMap;
+use winemu_windows::{
+    shell::{Folder, combine_path},
+    system::{SystemInfo, SystemInfoArgs},
+};
+use zerocopy::IntoBytes;
 
 use winemu_backend_unicorn::Prot;
 use winemu_pe::{PAGE_SIZE, Symbol};
@@ -37,6 +42,7 @@ pub(crate) struct ApiTarget {
 pub(crate) enum Effect {
     Return(u64),
     Continue,
+    Command,
     ExitProcess(u32),
     ExitThread(u32),
 }
@@ -71,6 +77,20 @@ impl ApiRegistry {
             for &(name, builtin) in Builtin::COM_EXPORTS {
                 registry.register(library, Symbol::Name(name.into()), Route::Builtin(builtin))?;
             }
+        }
+        for &(name, builtin) in Builtin::SHELL_EXPORTS {
+            registry.register(
+                "shell32.dll",
+                Symbol::Name(name.into()),
+                Route::Builtin(builtin),
+            )?;
+        }
+        for &(name, builtin) in Builtin::SHLWAPI_EXPORTS {
+            registry.register(
+                "shlwapi.dll",
+                Symbol::Name(name.into()),
+                Route::Builtin(builtin),
+            )?;
         }
         Ok(registry)
     }
@@ -282,7 +302,7 @@ impl GuestRuntime {
     }
 
     /// 获取 Win32 API 参数。
-    fn win_arg(&self, index: usize) -> Result<u64, Error> {
+    pub(crate) fn win_arg(&self, index: usize) -> Result<u64, Error> {
         abi::argument(&self.cpu, index)
     }
 
@@ -292,6 +312,55 @@ impl GuestRuntime {
         let result = match api {
             Builtin::ProcessId => u64::from(PROCESS_ID),
             Builtin::CurrentProcess => u64::MAX,
+            Builtin::KnownFolder | Builtin::LegacyFolder(_) => self.shell_folder(api)?,
+            Builtin::ShellCombine(wide) => self.shell_combine(wide)?,
+            Builtin::ModuleList => self.process_modules()?,
+            Builtin::ShellExists(wide) => {
+                let address = self.win_arg(0)?;
+                u64::from(
+                    address != 0
+                        && self
+                            .files
+                            .attributes(&self.string(address, wide)?)
+                            .is_some(),
+                )
+            }
+            Builtin::FileAttributes(wide) => self.file_attributes(wide, false)?,
+            Builtin::FileAttributesEx(wide) => self.file_attributes(wide, true)?,
+            Builtin::DirectoryCreate(wide) => self.directory_create(wide)?,
+            Builtin::TaskMemoryAlloc => self.heap_api(Builtin::Malloc)?,
+            Builtin::TaskMemoryFree => {
+                self.heap_api(Builtin::Free)?;
+                0
+            }
+            Builtin::SystemInfo => {
+                let info = SystemInfo::x64(&SystemInfoArgs {
+                    page_size: 4096,
+                    minimum_address: crate::loader::MIN_IMAGE_ADDRESS,
+                    maximum_address: 0x0000_7fff_ffff_ffff,
+                    allocation_granularity: 0x1_0000,
+                });
+                self.write(self.win_arg(0)?, info.as_bytes())?;
+                0
+            }
+            Builtin::ProcessCreate(wide) => return self.start_command(wide),
+            Builtin::WinExec => return self.start_legacy_command(),
+            Builtin::PipeCreate | Builtin::HandleInformation => self.command_pipe(api)?,
+            Builtin::ProcessExitCode => {
+                let handle = self.win_arg(0)?;
+                let code = if handle == u64::MAX {
+                    Some(259)
+                } else {
+                    self.processes.exit_code(handle, false)
+                };
+                if let Some(code) = code {
+                    self.write(self.win_arg(1)?, &code.to_le_bytes())?;
+                    1
+                } else {
+                    self.set_last_error(6)?;
+                    0
+                }
+            }
             Builtin::ComInitialize => {
                 let reserved = self.win_arg(0)?;
                 let flags = dword(self.win_arg(1)?);
@@ -390,6 +459,9 @@ impl GuestRuntime {
             Builtin::RegistryQuery(wide) => u64::from(self.registry_query(wide)?),
             Builtin::RegistrySet(wide) => u64::from(self.registry_set(wide)?),
             Builtin::FileOpen(wide) => self.file_open(wide)?,
+            Builtin::FileFind(_) | Builtin::FileFindNext | Builtin::FileFindClose => {
+                self.file_find(api)?
+            }
             Builtin::FileRead
             | Builtin::FileSize
             | Builtin::FileSeek
@@ -497,8 +569,19 @@ impl GuestRuntime {
     /// 执行句柄相关的线程操作，等待时保存 API 入口上下文。
     fn thread_handle(&mut self, api: Builtin) -> Result<Effect, Error> {
         let handle = self.win_arg(0)?;
-        if matches!(api, Builtin::CloseHandle) && self.files.close(handle) {
+        if matches!(api, Builtin::CloseHandle)
+            && (self.files.close(handle) || self.processes.close(handle))
+        {
             return Ok(Effect::Return(1));
+        }
+        if matches!(api, Builtin::WaitForSingleObject) && self.processes.is_signaled(handle) {
+            return Ok(Effect::Return(0));
+        }
+        if matches!(api, Builtin::GetExitCodeThread) {
+            if let Some(code) = self.processes.exit_code(handle, true) {
+                self.write(self.win_arg(1)?, &code.to_le_bytes())?;
+                return Ok(Effect::Return(1));
+            }
         }
         let Some(id) = self.scheduler.thread_from_handle(handle) else {
             self.set_last_error(6)?;
@@ -559,7 +642,122 @@ impl GuestRuntime {
         }
     }
 
+    /// 在 guest 的虚拟文件系统中新建目录。
+    fn directory_create(&mut self, wide: bool) -> Result<u64, Error> {
+        let pointer = self.win_arg(0)?;
+        if pointer == 0 || self.win_arg(1)? != 0 {
+            self.set_last_error(87)?;
+            return Ok(0);
+        }
+        let path = self.string(pointer, wide)?;
+        match self.files.create_directory(&path) {
+            Ok(()) => Ok(1),
+            Err(code) => {
+                self.set_last_error(code)?;
+                Ok(0)
+            }
+        }
+    }
+
+    /// 从虚拟文件账本提供 Windows 文件属性。
+    fn file_attributes(&mut self, wide: bool, extended: bool) -> Result<u64, Error> {
+        let address = self.win_arg(0)?;
+        let failure = if extended { 0 } else { u64::from(u32::MAX) };
+        if address == 0 || (extended && (self.win_arg(1)? != 0 || self.win_arg(2)? == 0)) {
+            self.set_last_error(87)?;
+            return Ok(failure);
+        }
+        let name = self.string(address, wide)?;
+        let Some(attributes) = self.files.attributes(&name) else {
+            self.set_last_error(2)?;
+            return Ok(failure);
+        };
+        if extended {
+            self.write(self.win_arg(2)?, attributes.as_bytes())?;
+            Ok(1)
+        } else {
+            Ok(u64::from(attributes.flags()))
+        }
+    }
+
+    /// 枚举当前 guest 自己实际装载的 PE 基址。
+    fn process_modules(&mut self) -> Result<u64, Error> {
+        if self.win_arg(0)? != u64::MAX {
+            self.set_last_error(6)?;
+            return Ok(0);
+        }
+        let out = self.win_arg(1)?;
+        let capacity = dword(self.win_arg(2)?);
+        let needed = self.win_arg(3)?;
+        if needed == 0 || (capacity >= 8 && out == 0) {
+            self.set_last_error(87)?;
+            return Ok(0);
+        }
+        let mut modules = self.modules();
+        modules.sort_unstable_by_key(|module| (module.is_dll, module.base));
+        let bytes = u32::try_from(modules.len() * 8).map_err(|_| Error::AddressSpace)?;
+        self.write(needed, &bytes.to_le_bytes())?;
+        for (i, module) in modules.iter().take((capacity / 8) as usize).enumerate() {
+            self.write(out + i as u64 * 8, &module.base.to_le_bytes())?;
+        }
+        Ok(1)
+    }
+
+    /// 按 Win32 文件搜索入口返回虚拟目录项。
+    fn file_find(&mut self, api: Builtin) -> Result<u64, Error> {
+        let first = self.win_arg(0)?;
+        match api {
+            Builtin::FileFind(extended) => {
+                if extended
+                    && (self.win_arg(1)? > 1
+                        || self.win_arg(3)? != 0
+                        || self.win_arg(4)? != 0
+                        || self.win_arg(5)? & !2 != 0)
+                {
+                    self.set_last_error(87)?;
+                    return Ok(u64::MAX);
+                }
+                let out = self.win_arg(if extended { 2 } else { 1 })?;
+                if first == 0 || out == 0 {
+                    self.set_last_error(87)?;
+                    return Ok(u64::MAX);
+                }
+                let query = self.string(first, true)?;
+                match self.files.find_first(&query) {
+                    Ok((handle, data)) => {
+                        self.write(out, data.as_bytes())?;
+                        Ok(handle)
+                    }
+                    Err(code) => {
+                        self.set_last_error(code)?;
+                        Ok(u64::MAX)
+                    }
+                }
+            }
+            Builtin::FileFindNext => match self.files.find_next(first) {
+                Ok(data) => {
+                    self.write(self.win_arg(1)?, data.as_bytes())?;
+                    Ok(1)
+                }
+                Err(code) => {
+                    self.set_last_error(code)?;
+                    Ok(0)
+                }
+            },
+            Builtin::FileFindClose => {
+                if self.files.find_close(first) {
+                    Ok(1)
+                } else {
+                    self.set_last_error(6)?;
+                    Ok(0)
+                }
+            }
+            _ => unreachable!("文件搜索 API"),
+        }
+    }
+
     /// 同步文件 API 与虚拟标准输出共享同一套 Win32 参数投影。
+    #[allow(clippy::too_many_lines, reason = "文件、管道和标准句柄的统一 API 路由")]
     fn file_api(&mut self, api: Builtin) -> Result<u64, Error> {
         let handle = self.win_arg(0)?;
         match api {
@@ -582,6 +780,27 @@ impl GuestRuntime {
                 if transferred == 0 || self.win_arg(4)? != 0 {
                     self.set_last_error(87)?;
                     return Ok(0);
+                }
+                if let Some(result) = self.processes.pipe_read(handle, count) {
+                    return match result {
+                        Ok(bytes) => {
+                            if !bytes.is_empty() {
+                                self.cpu.write(output, &bytes)?;
+                            }
+                            self.cpu.write(
+                                transferred,
+                                &u32::try_from(bytes.len())
+                                    .expect("DWORD 缓冲长度")
+                                    .to_le_bytes(),
+                            )?;
+                            Ok(1)
+                        }
+                        Err(code) => {
+                            self.cpu.write(transferred, &[0; 4])?;
+                            self.set_last_error(code)?;
+                            Ok(0)
+                        }
+                    };
                 }
                 if let Some(bytes) = self.files.read(handle, count) {
                     if !bytes.is_empty() {
@@ -618,7 +837,10 @@ impl GuestRuntime {
                     }
                 }
             }
-            Builtin::FileWrite if (0x3000_0001..=0x3000_0002).contains(&handle) => {
+            Builtin::FileWrite
+                if (0x3000_0001..=0x3000_0002).contains(&handle)
+                    || self.processes.is_pipe_writer(handle) =>
+            {
                 let count = dword(self.win_arg(2)?);
                 let transferred = self.win_arg(3)?;
                 if count > 1024 * 1024 || transferred == 0 || self.win_arg(4)? != 0 {
@@ -629,11 +851,18 @@ impl GuestRuntime {
                 if count != 0 {
                     self.cpu.read(self.win_arg(1)?, &mut data)?;
                 }
+                if let Some(Err(code)) = self.processes.pipe_write(handle, &data) {
+                    self.cpu.write(transferred, &[0; 4])?;
+                    self.set_last_error(code)?;
+                    return Ok(0);
+                }
                 self.cpu.write(transferred, &count.to_le_bytes())?;
-                self.record(GuestEvent::Output {
-                    stream: dword(handle - 0x3000_0000),
-                    data,
-                });
+                if !self.processes.is_pipe_writer(handle) {
+                    self.record(GuestEvent::Output {
+                        stream: dword(handle - 0x3000_0000),
+                        data,
+                    });
+                }
                 return Ok(1);
             }
             Builtin::FileWrite => {}
@@ -673,6 +902,111 @@ impl GuestRuntime {
                 }
             }
         }
+    }
+
+    /// 解析运行时自己的 Windows 安装目录和用户目录。
+    fn folder_path(&self, folder: Folder, default: bool) -> String {
+        let env = |key: &str, fallback: &str| {
+            self.environment
+                .get(key)
+                .filter(|_| !default)
+                .map_or_else(|| fallback.to_owned(), Clone::clone)
+        };
+        let profile = env("USERPROFILE", r"C:\Users\WinEmu");
+        let windows = env("SYSTEMROOT", r"C:\Windows");
+        match folder {
+            Folder::Public => env("PUBLIC", r"C:\Users\Public"),
+            Folder::ProgramData => env("PROGRAMDATA", r"C:\ProgramData"),
+            Folder::ProgramFiles => env("PROGRAMFILES", r"C:\Program Files"),
+            Folder::Profile => profile,
+            Folder::Roaming => env("APPDATA", &format!(r"{profile}\AppData\Roaming")),
+            Folder::Local => env("LOCALAPPDATA", &format!(r"{profile}\AppData\Local")),
+            Folder::System => format!(r"{windows}\System32"),
+            Folder::Windows => windows,
+            Folder::Desktop => format!(r"{profile}\Desktop"),
+            Folder::Documents => format!(r"{profile}\Documents"),
+        }
+    }
+
+    /// 投影 `PathCombine` 的虚拟字符串操作。
+    fn shell_combine(&mut self, wide: bool) -> Result<u64, Error> {
+        let out = self.win_arg(0)?;
+        if out == 0 {
+            return Ok(0);
+        }
+        let text = |address| {
+            (address != 0)
+                .then(|| self.string(address, wide))
+                .transpose()
+        };
+        let directory = text(self.win_arg(1)?)?;
+        let filename = text(self.win_arg(2)?)?;
+        let result = combine_path(directory.as_deref(), filename.as_deref())
+            .map(|path| text_bytes(&path, wide))
+            .filter(|path| path.len() <= if wide { 520 } else { 260 });
+        if let Some(bytes) = result {
+            self.write(out, &bytes)?;
+            Ok(out)
+        } else {
+            self.write(out, if wide { &[0, 0] } else { &[0] })?;
+            Ok(0)
+        }
+    }
+
+    /// 使用同一虚拟目录模型生成 Known Folder 和旧版 CSIDL 的路径。
+    fn shell_folder(&mut self, api: Builtin) -> Result<u64, Error> {
+        const INVALID: u64 = 0x8007_0057;
+        let (folder, out, default, alloc, wide) = match api {
+            Builtin::KnownFolder => {
+                let out = self.win_arg(3)?;
+                if out == 0 || self.win_arg(0)? == 0 || self.win_arg(2)? != 0 {
+                    return Ok(INVALID);
+                }
+                self.write(out, &[0; 8])?;
+                let flags = dword(self.win_arg(1)?);
+                if flags & !(0x0400 | 0x4000) != 0 {
+                    return Ok(INVALID);
+                }
+                let mut guid = [0; 16];
+                self.read(self.win_arg(0)?, &mut guid)?;
+                (
+                    Folder::from_guid(guid),
+                    out,
+                    flags & 0x0400 != 0,
+                    true,
+                    true,
+                )
+            }
+            Builtin::LegacyFolder(wide) => {
+                let out = self.win_arg(4)?;
+                let flags = self.win_arg(3)?;
+                let id = dword(self.win_arg(1)?);
+                if out == 0 || self.win_arg(2)? != 0 || flags > 1 || id > 0xff {
+                    return Ok(INVALID);
+                }
+                (Folder::from_csidl(id), out, flags == 1, false, wide)
+            }
+            _ => unreachable!("目录查询 API"),
+        };
+        let Some(folder) = folder else {
+            return Ok(INVALID);
+        };
+        let path = self.folder_path(folder, default);
+        if !self.files.mount_directory(&path) {
+            return Ok(INVALID);
+        }
+        let bytes = text_bytes(&path, wide);
+        if alloc {
+            let allocation = self.allocate(bytes.len() as u64, Protection::ReadWrite)?;
+            self.write(allocation, &bytes)?;
+            self.write(out, &allocation.to_le_bytes())?;
+        } else {
+            if bytes.len() > if wide { 520 } else { 260 } {
+                return Ok(0x8007_007a);
+            }
+            self.write(out, &bytes)?;
+        }
+        Ok(0)
     }
 
     /// GetEnvironmentVariableA/W 使用字符数作为缓冲区长度。

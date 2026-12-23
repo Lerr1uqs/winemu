@@ -7,8 +7,10 @@ from enum import IntEnum
 from os import PathLike
 from pathlib import Path
 from typing import Literal, TypeAlias
+from uuid import UUID
 
 from ._winemu import EventRecord, Instruction, Module, NativeRuntime, StopKind, WinEmuError
+from .com import ComServers
 
 PathArg: TypeAlias = str | PathLike[str]
 Symbol: TypeAlias = str | int
@@ -163,6 +165,25 @@ class Interceptor:
         return None if callback is None else callback(context)
 
 
+@dataclass(frozen=True)
+class CommandRequest:
+    """从 Win32 启动接口取得的 guest 命令请求。"""
+
+    application: str | None
+    command_line: str | None
+    directory: str | None
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """虚拟进程退出状态。error_code 用于模拟启动失败。"""
+
+    exit_code: int = 0
+    stdout: bytes = b""
+    stderr: bytes = b""
+    error_code: int | None = None
+
+
 class Emulator:
     """一次独立的 Windows x64 用户态模拟进程。"""
 
@@ -179,6 +200,8 @@ class Emulator:
         """设置明确授权的 DLL 搜索路径、环境、命令行和 API-set 来源。"""
         self._native = NativeRuntime()
         self._apis: list[ApiHook] = []
+        self._command: Callable[[CommandRequest], CommandResult] | None = None
+        self._com: ComServers | None = None
         self._breakpoints: dict[int, BreakHook] = {}
         self.interceptor = Interceptor(self._native)
         for directory in dll_dirs:
@@ -236,6 +259,19 @@ class Emulator:
             return callback
 
         return register
+
+    def register_com_server(self, clsid: UUID, module: Module | str) -> None:
+        """从真实 guest DLL 注册进程内 COM 类。"""
+        if self._com is None:
+            self._com = ComServers(self)
+        self._com.register(clsid, module)
+
+    def intercept_commands(
+        self, callback: Callable[[CommandRequest], CommandResult],
+    ) -> Callable[[CommandRequest], CommandResult]:
+        """将 guest CreateProcessA/W 和 WinExec 请求交给脚本处理。"""
+        self._command = callback
+        return callback
 
     def breakpoint(self, address: int, callback: BreakHook) -> None:
         """在执行指定 guest 指令前调用脚本。"""
@@ -331,6 +367,11 @@ class Emulator:
                     self._breakpoints[stop.value](context)
                 elif stop.kind == StopKind.Api:
                     self._native.complete_callback(self._apis[stop.value](context))
+                elif stop.kind == StopKind.Command:
+                    if self._command is None:
+                        raise WinEmuError("Win32 命令需要显式注册 guest 命令拦截器")
+                    result = self._command(CommandRequest(*self._native.command()))
+                    self._native.complete_command(result.exit_code, result.stdout, result.stderr, result.error_code)
                 else:
                     value = self.interceptor._call(stop.value, stop.kind == StopKind.Enter, context)
                     self._native.complete_callback(value)
@@ -340,6 +381,6 @@ class Emulator:
 
 
 __all__ = [
-    "CallContext", "Emulator", "EventRecord", "Hive", "Instruction", "Interceptor", "Module",
+    "CallContext", "CommandRequest", "CommandResult", "Emulator", "EventRecord", "Hive", "Instruction", "Interceptor", "Module",
     "ProcessExited", "Protection", "RegistryType", "Trace", "WinEmuError",
 ]

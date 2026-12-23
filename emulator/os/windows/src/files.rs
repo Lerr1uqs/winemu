@@ -1,6 +1,74 @@
 //! 显式挂载的 Windows guest 只读文件和每个打开句柄的游标。
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
+
+use zerocopy::{
+    Immutable, IntoBytes,
+    byteorder::little_endian::{U16, U32},
+};
+
+/// Windows 文件属性和时间戳的公共前缀。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+pub struct FileAttributes {
+    attributes: U32,
+    timestamps: [u8; 24],
+    size_high: U32,
+    size_low: U32,
+}
+
+impl FileAttributes {
+    /// 从虚拟节点的属性和数据长度构造 Windows 结构。
+    fn new(directory: bool, size: u64) -> Self {
+        let [low0, low1, low2, low3, high0, high1, high2, high3] = size.to_le_bytes();
+        Self {
+            attributes: (if directory { 0x10_u32 } else { 0x80 }).into(),
+            timestamps: [0; 24],
+            size_high: u32::from_le_bytes([high0, high1, high2, high3]).into(),
+            size_low: u32::from_le_bytes([low0, low1, low2, low3]).into(),
+        }
+    }
+
+    /// 返回兼容 Win32 的属性标志。
+    #[must_use]
+    pub fn flags(&self) -> u32 {
+        self.attributes.get()
+    }
+}
+
+/// FindFirstFileW/FindNextFileW 返回的标准数据布局。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+pub struct FindData {
+    metadata: FileAttributes,
+    reserved: [u8; 8],
+    name: [U16; 260],
+    short_name: [U16; 14],
+}
+
+impl FindData {
+    /// 编码虚拟文件的目录项、长度以及 UTF-16 名称。
+    fn new(name: &str, directory: bool, size: u64) -> Self {
+        let mut encoded = [U16::ZERO; 260];
+        for (slot, unit) in encoded.iter_mut().take(259).zip(name.encode_utf16()) {
+            *slot = unit.into();
+        }
+        Self {
+            metadata: FileAttributes::new(directory, size),
+            reserved: [0; 8],
+            name: encoded,
+            short_name: [U16::ZERO; 14],
+        }
+    }
+}
+
+struct Node {
+    bytes: Arc<[u8]>,
+    name: String,
+}
 
 struct OpenFile {
     bytes: Arc<[u8]>,
@@ -9,9 +77,12 @@ struct OpenFile {
 
 pub struct Files {
     directory: String,
-    nodes: BTreeMap<String, Arc<[u8]>>,
+    nodes: BTreeMap<String, Node>,
+    directories: BTreeSet<String>,
+    searches: BTreeMap<u64, VecDeque<FindData>>,
     handles: BTreeMap<u64, OpenFile>,
     next: u64,
+    next_search: u64,
 }
 
 impl Default for Files {
@@ -20,6 +91,9 @@ impl Default for Files {
         Self {
             directory: "C:\\".into(),
             nodes: BTreeMap::new(),
+            directories: BTreeSet::new(),
+            searches: BTreeMap::new(),
+            next_search: 0x3100_0000,
             handles: BTreeMap::new(),
             next: 0x3000_0100,
         }
@@ -68,22 +142,67 @@ impl Files {
         let Some(path) = self.path(path) else {
             return false;
         };
+        self.mount_directory(&path);
         self.directory = path;
         true
     }
 
-    /// 将文件字节挂载到虚拟路径中。
-    pub fn mount(&mut self, path: &str, bytes: &[u8]) -> bool {
-        let Some(path) = self.path(path) else {
+    /// 为 Windows 配置挂载目录及其父目录。
+    pub fn mount_directory(&mut self, name: &str) -> bool {
+        let Some(path) = self.path(name) else {
             return false;
         };
-        self.nodes.insert(path, Arc::from(bytes));
+        let mut ancestors = path.as_str();
+        while let Some((parent, _)) = ancestors.rsplit_once('\\') {
+            if !self.directories.insert(ancestors.to_owned()) {
+                break;
+            }
+            ancestors = parent;
+        }
+        true
+    }
+
+    /// 在已存在的虚拟父目录下创建一个空目录。
+    pub fn create_directory(&mut self, name: &str) -> Result<(), u32> {
+        let path = self.path(name).ok_or(3_u32)?;
+        if self.attributes(&path).is_some() {
+            return Err(183);
+        }
+        let (parent, _) = path.rsplit_once('\\').ok_or(3_u32)?;
+        let parent = if parent.len() == 2 {
+            format!("{parent}\\")
+        } else {
+            parent.to_owned()
+        };
+        let Some(attributes) = self.attributes(&parent) else {
+            return Err(3);
+        };
+        if attributes.flags() != 0x10 {
+            return Err(3);
+        }
+        self.directories.insert(path);
+        Ok(())
+    }
+
+    /// 将文件字节挂载到虚拟路径中。
+    pub fn mount(&mut self, path: &str, bytes: &[u8]) -> bool {
+        let Some(normalized) = self.path(path) else {
+            return false;
+        };
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+        self.nodes.insert(
+            normalized,
+            Node {
+                bytes: Arc::from(bytes),
+                name,
+            },
+        );
         true
     }
 
     /// 打开一个只读节点，创建独立的读取游标。
     pub fn open(&mut self, path: &str) -> Option<u64> {
-        let node = self.nodes.get(&self.path(path)?)?.clone();
+        let node = self.nodes.get(&self.path(path)?)?.bytes.clone();
         let handle = self.next;
         self.next += 1;
         self.handles.insert(
@@ -118,6 +237,93 @@ impl Files {
         Some(self.handles.get(&handle)?.bytes.len() as u64)
     }
 
+    /// 查询虚拟文件或由已挂载文件形成的目录属性。
+    #[must_use]
+    pub fn attributes(&self, path: &str) -> Option<FileAttributes> {
+        let path = self.path(path)?;
+        if let Some(node) = self.nodes.get(&path) {
+            return Some(FileAttributes::new(false, node.bytes.len() as u64));
+        }
+        let prefix = format!("{}\\", path.trim_end_matches('\\'));
+        let is_directory = self.directories.contains(&path)
+            || path.len() == 3
+            || self
+                .nodes
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(name, _)| name.starts_with(&prefix));
+        is_directory.then(|| FileAttributes::new(true, 0))
+    }
+
+    /// 在虚拟路径中寻找匹配的文件和目录，并返回搜索句柄。
+    pub fn find_first(&mut self, query: &str) -> Result<(u64, FindData), u32> {
+        let (parent, mask) = query.rsplit_once(['/', '\\']).unwrap_or((".", query));
+        if mask.is_empty() {
+            return Err(3);
+        }
+        let prefix = self.path(&format!("{parent}/")).ok_or(3_u32)?;
+        let prefix = format!("{}\\", prefix.trim_end_matches('\\'));
+        let mask: Vec<_> = if mask == "*.*" {
+            "*".into()
+        } else {
+            mask.to_uppercase()
+        }
+        .chars()
+        .collect();
+        let mut found = BTreeMap::new();
+        for (path, node) in self.nodes.range(prefix.clone()..) {
+            let Some(relative) = path.strip_prefix(&prefix) else {
+                break;
+            };
+            let (name, directory) = relative
+                .split_once('\\')
+                .map_or((relative, false), |(part, _)| (part, true));
+            if wildcard(&mask, &name.chars().collect::<Vec<_>>()) {
+                found.entry(name).or_insert_with(|| {
+                    if directory {
+                        FindData::new(name, true, 0)
+                    } else {
+                        FindData::new(&node.name, false, node.bytes.len() as u64)
+                    }
+                });
+            }
+        }
+        for path in self.directories.range(prefix.clone()..) {
+            let Some(relative) = path.strip_prefix(&prefix) else {
+                break;
+            };
+            if relative.is_empty() {
+                continue;
+            }
+            let name = relative.split('\\').next().unwrap_or(relative);
+            if wildcard(&mask, &name.chars().collect::<Vec<_>>()) {
+                found
+                    .entry(name)
+                    .or_insert_with(|| FindData::new(name, true, 0));
+            }
+        }
+        let mut entries: VecDeque<_> = found.into_values().collect();
+        let first = entries.pop_front().ok_or(2_u32)?;
+        let handle = self.next_search;
+        self.next_search += 1;
+        self.searches.insert(handle, entries);
+        Ok((handle, first))
+    }
+
+    /// 推进同一个虚拟文件搜索。
+    pub fn find_next(&mut self, search: u64) -> Result<FindData, u32> {
+        self.searches
+            .get_mut(&search)
+            .ok_or(6_u32)?
+            .pop_front()
+            .ok_or(18)
+    }
+
+    /// 释放 `FindFirstFile` 系列的搜索句柄。
+    pub fn find_close(&mut self, search: u64) -> bool {
+        self.searches.remove(&search).is_some()
+    }
+
     /// 按 `FILE_BEGIN、FILE_CURRENT` 或 `FILE_END` 更新游标。
     pub fn seek(&mut self, handle: u64, offset: i64, origin: u32) -> Result<u64, u32> {
         let file = self.handles.get_mut(&handle).ok_or(6_u32)?;
@@ -130,4 +336,30 @@ impl Files {
         file.position = base.checked_add_signed(offset).ok_or(131_u32)?;
         Ok(file.position)
     }
+}
+
+/// 使用 Windows 文件名的基本星号和问号模式。
+fn wildcard(pattern: &[char], name: &[char]) -> bool {
+    let (mut p, mut n, mut retry) = (0, 0, None);
+    while n < name.len() {
+        match pattern.get(p) {
+            Some(&ch) if ch == '?' || (ch == name[n] && ch != '*') => {
+                p += 1;
+                n += 1;
+            }
+            Some('*') => {
+                p += 1;
+                retry = Some((p, n));
+            }
+            _ => {
+                let Some((next, previous)) = retry else {
+                    return false;
+                };
+                p = next;
+                n = previous + 1;
+                retry = Some((next, n));
+            }
+        }
+    }
+    pattern[p..].iter().all(|&ch| ch == '*')
 }

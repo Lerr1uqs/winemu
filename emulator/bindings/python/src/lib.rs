@@ -14,7 +14,8 @@ use pyo3::{
     types::{PyBytes, PyModule},
 };
 use winemu_guest_runtime::{
-    Error, Event, GuestEvent, GuestRuntime, Module, Protection, Register, RegistryValue, Symbol,
+    CommandOutput, Error, Event, GuestEvent, GuestRuntime, Module, Protection, Register,
+    RegistryValue, Symbol,
 };
 
 create_exception!(_winemu, WinEmuError, PyRuntimeError);
@@ -73,6 +74,7 @@ enum StopKind {
     Returned,
     Exited,
     Api,
+    Command,
     Breakpoint,
     Enter,
     Leave,
@@ -91,6 +93,7 @@ impl From<Event> for PyStop {
             Event::Returned(value) => (StopKind::Returned, value),
             Event::Exited(value) => (StopKind::Exited, u64::from(value)),
             Event::Api(value) => (StopKind::Api, value),
+            Event::Command => (StopKind::Command, 0),
             Event::Breakpoint(value) => (StopKind::Breakpoint, value),
             Event::InterceptorEnter(value) => (StopKind::Enter, value),
             Event::InterceptorLeave(value) => (StopKind::Leave, value),
@@ -404,6 +407,34 @@ impl PyRuntime {
     /// 回写 Python callback 返回值或允许继续原函数。
     fn complete_callback(&mut self, value: Option<u64>) -> PyResult<()> {
         self.0.complete_callback(value).map_err(project)
+    }
+
+    /// 读取虚拟命令的应用、命令行和工作目录。
+    fn command(&self) -> PyResult<(Option<&str>, Option<&str>, Option<&str>)> {
+        let request = self.0.command().map_err(project)?;
+        Ok((
+            request.application.as_deref(),
+            request.command_line.as_deref(),
+            request.directory.as_deref(),
+        ))
+    }
+
+    /// 提交命令的 guest 退出码、标准输出和错误结果。
+    fn complete_command(
+        &mut self,
+        exit_code: u32,
+        stdout: &[u8],
+        stderr: &[u8],
+        error_code: Option<u32>,
+    ) -> PyResult<()> {
+        self.0
+            .complete_command(CommandOutput {
+                exit_code,
+                stdout,
+                stderr,
+                error_code,
+            })
+            .map_err(project)
     }
 
     /// 在 Python callback 异常时结束本次执行。

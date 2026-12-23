@@ -1,6 +1,7 @@
 //! Windows PE、Unicorn 和虚拟 Win32 环境的公共执行入口。
 
 mod abi;
+mod command;
 mod loader;
 mod memory;
 mod scheduler;
@@ -20,6 +21,7 @@ use winemu_windows::{
     PEB_ADDRESS, Process, ProcessMemory, TEB_ADDRESS, THREAD_ID, ThreadArgs, registry,
 };
 
+pub use command::{CommandOutput, CommandRequest};
 pub use loader::Module;
 pub use memory::Protection;
 pub use winemu_backend_unicorn::{Instruction, Register};
@@ -100,6 +102,7 @@ pub enum Event {
     Returned(u64),
     Exited(u32),
     Api(u64),
+    Command,
     Breakpoint(u64),
     InterceptorEnter(u64),
     InterceptorLeave(u64),
@@ -148,6 +151,7 @@ enum Phase {
     Idle,
     Running,
     Api,
+    Command,
     Breakpoint,
     Enter,
     Leave,
@@ -205,6 +209,8 @@ pub struct GuestRuntime {
     registry: registry::Registry,
     apartments: winemu_windows::com::Apartments,
     files: winemu_windows::files::Files,
+    processes: winemu_windows::processes::Processes,
+    pending_command: Option<command::PendingCommand>,
     environment: BTreeMap<String, String>,
     command_line: [u64; 2],
     command_line_set: bool,
@@ -245,6 +251,8 @@ impl GuestRuntime {
             registry: registry::Registry::default(),
             apartments: winemu_windows::com::Apartments::default(),
             files: winemu_windows::files::Files::default(),
+            processes: winemu_windows::processes::Processes::default(),
+            pending_command: None,
             environment: BTreeMap::new(),
             command_line: [0; 2],
             command_line_set: false,
@@ -590,7 +598,9 @@ impl GuestRuntime {
     pub fn advance(&mut self) -> Result<Event, Error> {
         match self.phase {
             Phase::Idle => return Err(Error::Idle),
-            Phase::Api | Phase::Enter | Phase::Leave => return Err(Error::PendingCallback),
+            Phase::Api | Phase::Command | Phase::Enter | Phase::Leave => {
+                return Err(Error::PendingCallback);
+            }
             Phase::Exited => return Err(Error::Exited),
             Phase::Running | Phase::Breakpoint => self.phase = Phase::Running,
         }
@@ -641,6 +651,10 @@ impl GuestRuntime {
                         Route::Builtin(api) => match self.builtin(api)? {
                             Effect::Return(value) => abi::return_to_caller(&mut self.cpu, value)?,
                             Effect::Continue => {}
+                            Effect::Command => {
+                                self.phase = Phase::Command;
+                                return Ok(Event::Command);
+                            }
                             Effect::ExitThread(code) if thread != THREAD_ID => {
                                 self.request_thread_exit(code)?;
                             }

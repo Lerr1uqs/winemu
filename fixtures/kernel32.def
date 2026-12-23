@@ -26,3 +26,9 @@ EXPORTS
     SetFilePointerEx
     GetStdHandle
     WriteFile
+    CreateProcessA
+    CreateProcessW
+    GetExitCodeProcess
+    CreatePipe
+    SetHandleInformation
+    WinExec

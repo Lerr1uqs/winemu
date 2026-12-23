@@ -216,3 +216,189 @@ def test_process_pseudohandle_and_com_apartment_aliases() -> None:
     assert emu.call(ole_init, 0, 0) == 0x80010106
     emu.call(base_uninit)
     assert emu.call(ole_init, 0, 0) == 0
+
+
+def test_virtual_command_uses_guest_process_and_pipe_handles(pe_images: Path) -> None:
+    """[TEST] 用真实 PE 的 A/W Win32 入口验证命令、退出码和重定向。"""
+    from winemu import CommandRequest, CommandResult
+
+    emu = Emulator()
+    requests: list[CommandRequest] = []
+
+    @emu.intercept_commands
+    def command(request: CommandRequest) -> CommandResult:
+        """[TEST] 提供两个普通测试命令的结果。"""
+        requests.append(request)
+        if request.application == "fixture-tool.exe":
+            return CommandResult(exit_code=23, stdout=b"ok", stderr=b"er")
+        if request.command_line == "fixture-legacy":
+            return CommandResult(stdout=b"legacy")
+        return CommandResult(error_code=2)
+
+    executable = emu.load(pe_images / "commands.exe")
+    assert emu.run(executable) == 42
+    assert requests == [
+        CommandRequest("fixture-tool.exe", "fixture-tool --check", r"C:\fixture"),
+        CommandRequest(None, "missing-tool", None),
+        CommandRequest(None, "fixture-legacy", None),
+    ]
+    events, dropped = emu.take_events()
+    assert dropped == 0
+    assert [event.data for event in events if event.kind == "output"] == [b"legacy"]
+
+
+def test_unhandled_guest_command_stops_at_interceptor(pe_images: Path) -> None:
+    """[TEST] 未注册命令时在 CreateProcess 停点返回明确缺口。"""
+    emu = Emulator()
+    executable = emu.load(pe_images / "commands.exe")
+    with pytest.raises(WinEmuError, match="命令拦截器"):
+        emu.run(executable)
+
+
+def test_com_activates_a_real_guest_class_factory(pe_images: Path) -> None:
+    """[TEST] CoCreateInstance 使用 guest DLL 的类工厂、接口和引用释放。"""
+    from uuid import UUID
+
+    emu = Emulator()
+    server = emu.load(pe_images / "com_server.dll")
+    clsid = UUID("88e3d532-dc4e-478f-b6e1-820304050607")
+    iid = UUID("1a82ce47-e2f3-4f71-a981-a20304050607")
+    emu.register_com_server(clsid, server)
+    block = emu.allocate(40)
+    emu.write(block, clsid.bytes_le + iid.bytes_le)
+    activate = emu.resolve("ole32.dll", "CoCreateInstance")
+
+    assert emu.call(activate, block, 0, 1, block + 16, block + 32) == 0
+    instance = int.from_bytes(emu.read(block + 32, 8), "little")
+    table = int.from_bytes(emu.read(instance, 8), "little")
+    getter = int.from_bytes(emu.read(table + 24, 8), "little")
+    assert emu.call(getter, instance) == 73
+    assert emu.call(emu.resolve(server, "ReleasedFactories")) == 1
+    emu.write(block + 16, bytes(16))
+    assert emu.call(activate, block, 0, 1, block + 16, block + 32) == 0x80004002
+    assert emu.read(block + 32, 8) == bytes(8)
+    assert emu.call(emu.resolve(server, "ReleasedFactories")) == 2
+
+
+def test_known_folders_use_the_guest_profile() -> None:
+    """[TEST] 新旧 Shell API 共享脚本配置，默认路径选项保留独立语义。"""
+    from uuid import UUID
+
+    path = r"C:\guest\profile"
+    emu = Emulator(environment={"USERPROFILE": path})
+    block = emu.allocate(320)
+    emu.write(block, UUID("5e6c858f-0e22-4760-9afe-ea3317b67173").bytes_le)
+    known = emu.resolve("shell32.dll", "SHGetKnownFolderPath")
+    legacy = emu.resolve("shell32.dll", "SHGetFolderPathA")
+    release = emu.resolve("ole32.dll", "CoTaskMemFree")
+    for flags, expected in ((0, path), (0x400, r"C:\Users\WinEmu")):
+        assert emu.call(known, block, flags, 0, block + 16) == 0
+        result = int.from_bytes(emu.read(block + 16, 8), "little")
+        text = (expected + "\0").encode("utf-16le")
+        assert emu.read(result, len(text)) == text
+        emu.call(release, result)
+    assert emu.call(legacy, 0, 0x28, 0, 0, block + 32) == 0
+    assert emu.read(block + 32, len(path) + 1) == path.encode() + bytes(1)
+
+
+def test_find_file_reads_mounted_guest_directory() -> None:
+    """[TEST] 虚拟目录搜索返回 UTF-16 名称、文件大小和正确的末尾状态。"""
+    emu = Emulator()
+    emu.mount_file(r"C:\data\alpha.txt", b"abcd")
+    emu.mount_file(r"C:\data\测试.TXT", b"xyz")
+    emu.mount_file(r"C:\data\nested\child.txt", b"other")
+    emu.mount_file(r"C:\data2\outside.txt", b"other")
+    memory = emu.allocate(4096)
+    output = memory + 512
+    emu.write(memory, (r"c:\DATA\*.txt" + "\0").encode("utf-16le"))
+
+    def entry() -> tuple[str, int]:
+        """[TEST] 从 WIN32_FIND_DATAW 读取有效的文件名和长度。"""
+        data = emu.read(output, 592)
+        name = data[44:564].decode("utf-16le").split("\0", 1)[0]
+        return name, int.from_bytes(data[32:36], "little")
+
+    first = emu.resolve("kernel32.dll", "FindFirstFileExW")
+    next_file = emu.resolve("kernel32.dll", "FindNextFileW")
+    close = emu.resolve("kernel32.dll", "FindClose")
+    last_error = emu.resolve("kernel32.dll", "GetLastError")
+    search = emu.call(first, memory, 1, output, 0, 0, 2)
+    assert search != 0xFFFFFFFFFFFFFFFF
+    assert entry() == ("alpha.txt", 4)
+    assert emu.call(next_file, search, output) == 1
+    assert entry() == ("测试.TXT", 3)
+    assert emu.call(next_file, search, output) == 0
+    assert emu.call(last_error) == 18
+    assert emu.call(close, search) == 1
+
+
+def test_system_info_describes_the_guest_cpu() -> None:
+    """[TEST] SYSTEM_INFO 使用模拟地址空间和单虚拟 CPU 的参数。"""
+    emu = Emulator()
+    out = emu.allocate(48)
+    emu.call(emu.resolve("kernel32.dll", "GetNativeSystemInfo"), out)
+    assert int.from_bytes(emu.read(out, 2), "little") == 9
+    assert int.from_bytes(emu.read(out + 4, 4), "little") == 4096
+    assert int.from_bytes(emu.read(out + 24, 8), "little") == 1
+    assert int.from_bytes(emu.read(out + 32, 4), "little") == 1
+    assert int.from_bytes(emu.read(out + 40, 4), "little") == 65536
+
+
+def test_path_combining_and_attributes_share_virtual_files() -> None:
+    """[TEST] Shell 路径组合和文件属性查询读取同一份 guest 挂载数据。"""
+    emu = Emulator()
+    emu.mount_file(r"C:\guest\data\data.bin", b"abcde")
+    memory = emu.allocate(4096)
+    emu.write(memory, b"C:\\guest\\profiles\0")
+    emu.write(memory + 64, b"..\\data\\data.bin\0")
+    combine = emu.resolve("shlwapi.dll", "PathCombineA")
+    exists = emu.resolve("shlwapi.dll", "PathFileExistsA")
+    attributes = emu.resolve("kernel32.dll", "GetFileAttributesExA")
+    result = memory + 128
+    ptr = emu.call(combine, result, memory, memory + 64)
+    expected = b"C:\\guest\\data\\data.bin\0"
+    assert ptr == result
+    assert emu.read(result, len(expected)) == expected
+    assert emu.call(exists, result) == 1
+    assert emu.call(attributes, result, 0, memory + 512) == 1
+    metadata = emu.read(memory + 512, 36)
+    assert int.from_bytes(metadata[:4], "little") == 0x80
+    assert int.from_bytes(metadata[32:], "little") == 5
+
+
+def test_module_enumeration_reports_full_size_when_truncated(pe_images: Path) -> None:
+    """[TEST] 当前进程只枚举实际 guest PE，返回完整缓冲区大小。"""
+    emu = Emulator()
+    leaf = emu.load(pe_images / "leaf.dll")
+    dynamic = emu.load(pe_images / "dynamic.dll")
+    base = emu.allocate(24)
+    emu.write(base, b"\xff" * 24)
+    enum_modules = emu.resolve("kernel32.dll", "K32EnumProcessModules")
+    assert emu.call(enum_modules, 0xFFFFFFFFFFFFFFFF, base, 8, base + 16) == 1
+    assert int.from_bytes(emu.read(base, 8), "little") == leaf.base
+    assert emu.read(base + 8, 8) == b"\xff" * 8
+    assert int.from_bytes(emu.read(base + 16, 4), "little") == 16
+    assert emu.call(enum_modules, 0xFFFFFFFFFFFFFFFF, base, 16, base + 16) == 1
+    assert int.from_bytes(emu.read(base + 8, 8), "little") == dynamic.base
+
+
+def test_create_directory_validates_virtual_parent() -> None:
+    """[TEST] 虚拟目录按已存在的 Known Folder 创建，缺失父目录会失败。"""
+    from uuid import UUID
+
+    emu = Emulator(environment={"USERPROFILE": r"C:\guest\profile"})
+    block = emu.allocate(512)
+    emu.write(block, UUID("5e6c858f-0e22-4760-9afe-ea3317b67173").bytes_le)
+    assert emu.call(emu.resolve("shell32.dll", "SHGetKnownFolderPath"), block, 0, 0, block + 16) == 0
+    create = emu.resolve("kernel32.dll", "CreateDirectoryA")
+    attrs = emu.resolve("kernel32.dll", "GetFileAttributesA")
+    last_error = emu.resolve("kernel32.dll", "GetLastError")
+    path = block + 64
+    emu.write(path, b"C:\\guest\\profile\\missing\\folder\0")
+    assert emu.call(create, path, 0) == 0
+    assert emu.call(last_error) == 3
+    emu.write(path, b"C:\\guest\\profile\\folder\0")
+    assert emu.call(create, path, 0) == 1
+    assert emu.call(attrs, path) == 0x10
+    assert emu.call(create, path, 0) == 0
+    assert emu.call(last_error) == 183

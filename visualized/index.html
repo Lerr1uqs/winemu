@@ -79,6 +79,17 @@
 </details>
 
 <details>
+  <summary>虚拟命令与 COM 对象</summary>
+  <section>
+    <dl>
+      <dt>命令启动</dt><dd><code>CreateProcessA/W</code> 或 <code>WinExec</code> 到达 Rust 跳板，Python 的 <code>intercept_commands</code> 返回虚拟退出结果。</dd>
+      <dt>进程与管道</dt><dd>Rust 发布可等待的 guest 句柄。重定向输出写到虚拟匿名管道，调用方使用 <code>ReadFile</code> 读取。</dd>
+      <dt>进程内 COM</dt><dd>显式注册 guest DLL 后，<code>CoCreateInstance</code> 通过重入执行真实的类工厂和对象构造。</dd>
+    </dl>
+  </section>
+</details>
+
+<details>
   <summary>观测和测试</summary>
   <section>
     <dl>

@@ -470,6 +470,7 @@ dependencies = [
  "winemu-backend-unicorn",
  "winemu-pe",
  "winemu-windows",
+ "zerocopy",
 ]
 
 [[package]]

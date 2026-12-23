@@ -83,13 +83,31 @@ events, dropped = emu.take_events()
 
 API hook 里的 `ctx.call` 会在 Unicorn 停止后开启另一段执行。调用原 Interceptor 对应的函数时用 `ctx.call_original`。这会跳过本次入口拦截，允许回调先拿到原函数结果，再决定是否替代外层调用。
 
+## 拦截 guest 命令
+
+`CreateProcessA/W` 和 `WinExec` 在 Win32 入口暂停，再将原始 guest 命令行交给脚本。脚本可以返回退出码、标准输出、标准错误或 Windows 启动错误。进程和管道句柄属于 guest，支持等待、退出码查询及同步读取重定向结果。
+
+```python
+from winemu import CommandRequest, CommandResult, Emulator
+
+emu = Emulator()
+
+@emu.intercept_commands
+def command(request: CommandRequest) -> CommandResult:
+    if request.command_line == "fixture-tool --check":
+        return CommandResult(exit_code=0, stdout=b"ready\n")
+    return CommandResult(error_code=2)
+```
+
+已装载的 guest COM DLL 可用 `emu.register_com_server(clsid, module)` 注册进程内类。注册后，`CoCreateInstance` 实际执行对应 DLL 的 `DllGetClassObject` 和 `IClassFactory::CreateInstance`。同时支持从 `USERPROFILE`、`APPDATA` 等 guest 配置解析 Known Folder，文件属性、目录创建和枚举使用虚拟文件系统，文件内容由 `mount_file` 提供的虚拟节点决定。
+
 ## 支持范围
 
 - PE32+ AMD64 用户态 EXE/DLL。支持基址冲突后的 DIR64 修正、静态导入的多 DLL 装载、导出转发、静态 TLS 和 DLL 初始化。默认从目标目录、`dll_dirs` 和 `system32` 查找 DLL。
 - Win32 API 首批实现覆盖进程身份、命令行、环境变量、模块句柄和动态装载、线程调度和等待、COM apartment 初始化、页分配、堆的基本分配、注册表、只读文件和标准输出。A 版字符串按 UTF-8 投影，W 版按 UTF-16LE 投影。
 - 线程在一个宿主线程内按指令时间片调度，使用独立的栈、TEB、LastError 和 TLS。当前支持线程句柄等待、`Sleep` 和有限超时。
 - 静态加载遇到缺失导入会给出 DLL 和符号名。普通 DLL 可用 Python 补环境或从已配置的目录取得。真实系统库已验收的路径是 System32 的 `ntdll.dll!RtlCompareMemory`。
-- 当前尚缺完整 NT syscall、SEH/unwind、延迟导入、API-set 的按导入者覆盖、PEB 模块链表、GUI/COM 对象激活及完整 Windows API 覆盖。调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。页保护实现覆盖显式分配区间，Win32 的虚拟内存、文件和注册表 API 是子集。
+- 当前尚缺完整 NT syscall、SEH/unwind、延迟导入、API-set 的按导入者覆盖、PEB 模块链表、GUI、系统 COM 服务（包括 WMI）及完整 Windows API 覆盖。调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。页保护实现覆盖显式分配区间，Win32 的虚拟内存、文件和注册表 API 是子集。
 - 验收宿主为 Linux/WSL。Windows 和 macOS 宿主的发行构建与验证仍待完成。
 
 [设计说明](design.md) · [结构和执行流程](visualized/index.html)

@@ -11,7 +11,7 @@ use winemu_pe::{Export, Image, Symbol, page_align};
 
 use crate::{Error, TRAP_BASE, windows::ApiRegistry};
 
-const MIN_IMAGE_ADDRESS: u64 = 0x1_0000;
+pub(crate) const MIN_IMAGE_ADDRESS: u64 = 0x1_0000;
 const RELOCATION_START: u64 = 0x2_0000_0000;
 const IMAGE_ALIGNMENT: u64 = 0x1_0000;
 

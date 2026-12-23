@@ -3,7 +3,10 @@
 pub mod apiset;
 pub mod com;
 pub mod files;
+pub mod processes;
 pub mod registry;
+pub mod shell;
+pub mod system;
 
 use zerocopy::{
     Immutable, IntoBytes,
@@ -109,8 +112,24 @@ impl Process {
 pub enum Builtin {
     ProcessId,
     CurrentProcess,
+    ProcessCreate(bool),
+    WinExec,
+    ProcessExitCode,
+    PipeCreate,
+    HandleInformation,
     ComInitialize,
     ComUninitialize,
+    TaskMemoryAlloc,
+    TaskMemoryFree,
+    KnownFolder,
+    LegacyFolder(bool),
+    SystemInfo,
+    ModuleList,
+    FileAttributes(bool),
+    FileAttributesEx(bool),
+    DirectoryCreate(bool),
+    ShellCombine(bool),
+    ShellExists(bool),
     ThreadId,
     LastError,
     SetLastError,
@@ -145,6 +164,9 @@ pub enum Builtin {
     FileOpen(bool),
     FileRead,
     FileSize,
+    FileFind(bool),
+    FileFindNext,
+    FileFindClose,
     FileSeek,
     StdHandle,
     FileWrite,
@@ -165,6 +187,19 @@ impl Builtin {
     pub const COM_EXPORTS: &'static [(&'static str, Self)] = &[
         ("CoInitializeEx", Self::ComInitialize),
         ("CoUninitialize", Self::ComUninitialize),
+        ("CoTaskMemAlloc", Self::TaskMemoryAlloc),
+        ("CoTaskMemFree", Self::TaskMemoryFree),
+    ];
+    pub const SHLWAPI_EXPORTS: &'static [(&'static str, Self)] = &[
+        ("PathCombineA", Self::ShellCombine(false)),
+        ("PathCombineW", Self::ShellCombine(true)),
+        ("PathFileExistsA", Self::ShellExists(false)),
+        ("PathFileExistsW", Self::ShellExists(true)),
+    ];
+    pub const SHELL_EXPORTS: &'static [(&'static str, Self)] = &[
+        ("SHGetKnownFolderPath", Self::KnownFolder),
+        ("SHGetFolderPathA", Self::LegacyFolder(false)),
+        ("SHGetFolderPathW", Self::LegacyFolder(true)),
     ];
     pub const REGISTRY_EXPORTS: &'static [(&'static str, Self)] = &[
         ("RegOpenKeyExA", Self::RegistryOpen(false)),
@@ -180,6 +215,21 @@ impl Builtin {
     pub const EXPORTS: &'static [(&'static str, Self)] = &[
         ("GetCurrentProcessId", Self::ProcessId),
         ("GetCurrentProcess", Self::CurrentProcess),
+        ("GetSystemInfo", Self::SystemInfo),
+        ("GetNativeSystemInfo", Self::SystemInfo),
+        ("K32EnumProcessModules", Self::ModuleList),
+        ("GetFileAttributesA", Self::FileAttributes(false)),
+        ("GetFileAttributesW", Self::FileAttributes(true)),
+        ("GetFileAttributesExA", Self::FileAttributesEx(false)),
+        ("GetFileAttributesExW", Self::FileAttributesEx(true)),
+        ("CreateDirectoryA", Self::DirectoryCreate(false)),
+        ("CreateDirectoryW", Self::DirectoryCreate(true)),
+        ("CreateProcessA", Self::ProcessCreate(false)),
+        ("CreateProcessW", Self::ProcessCreate(true)),
+        ("WinExec", Self::WinExec),
+        ("GetExitCodeProcess", Self::ProcessExitCode),
+        ("CreatePipe", Self::PipeCreate),
+        ("SetHandleInformation", Self::HandleInformation),
         ("GetCurrentThreadId", Self::ThreadId),
         ("GetLastError", Self::LastError),
         ("SetLastError", Self::SetLastError),
@@ -210,6 +260,10 @@ impl Builtin {
         ("CreateFileW", Self::FileOpen(true)),
         ("ReadFile", Self::FileRead),
         ("GetFileSizeEx", Self::FileSize),
+        ("FindFirstFileW", Self::FileFind(false)),
+        ("FindFirstFileExW", Self::FileFind(true)),
+        ("FindNextFileW", Self::FileFindNext),
+        ("FindClose", Self::FileFindClose),
         ("SetFilePointerEx", Self::FileSeek),
         ("GetStdHandle", Self::StdHandle),
         ("WriteFile", Self::FileWrite),

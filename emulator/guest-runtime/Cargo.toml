@@ -12,3 +12,4 @@ winemu-pe.workspace = true
 winemu-backend-unicorn.workspace = true
 winemu-windows.workspace = true
 thiserror.workspace = true
+zerocopy.workspace = true
