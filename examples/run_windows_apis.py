@@ -1,11 +1,12 @@
-"""演示 WinEmu 的文件句柄、PE 签名解析和文件信任验证。"""
+"""演示 WinEmu 的虚拟进程、文件句柄、PE 签名解析和信任验证。"""
 
 import argparse
+from collections.abc import Iterator
 from pathlib import Path
 from struct import Struct, pack, pack_into
 from uuid import UUID
 
-from winemu import Emulator, WinEmuError
+from winemu import Emulator, VirtualProcess, WinEmuError
 
 DEFAULT_PE = Path(__file__).resolve().parents[1] / "assets" / "TestcaseCtfTuringSDK.dll"
 DWORD = Struct("<I")
@@ -19,6 +20,71 @@ def require_success(emu: Emulator, result: int, api: str) -> None:
     if not result:
         error = emu.call(emu.resolve("kernel32.dll", "GetLastError"))
         raise WinEmuError(f"{api} 失败，GetLastError={error:#010x}")
+
+
+def snapshot_entries(
+    emu: Emulator, snapshot: int, scratch: int, size: int, first: str, next_entry: str,
+) -> Iterator[bytes]:
+    """按 Tool Help 的结构大小和独立游标取出 guest 条目。"""
+    emu.write(scratch, DWORD.pack(size))
+    first_api = emu.resolve("kernel32.dll", first)
+    next_api = emu.resolve("kernel32.dll", next_entry)
+    result = emu.call(first_api, snapshot, scratch)
+    while result:
+        yield emu.read(scratch, size)
+        result = emu.call(next_api, snapshot, scratch)
+    error = emu.call(emu.resolve("kernel32.dll", "GetLastError"))
+    if error != 18:  # ERROR_NO_MORE_FILES
+        raise WinEmuError(f"枚举快照失败，GetLastError={error:#010x}")
+
+
+def show_processes(emu: Emulator, scratch: int) -> None:
+    """配置两个虚拟进程并用真实 Windows 查询调用交叉读取它们。"""
+    kernel = "kernel32.dll"
+    guest_pid = emu.call(emu.resolve(kernel, "GetCurrentProcessId"))
+    emu.configure_processes([
+        VirtualProcess(6000, r"C:\demo\worker.exe", parent_pid=guest_pid, thread_ids=(6100, 6101)),
+        VirtualProcess(6001, r"C:\demo\helper.exe", parent_pid=6000, thread_ids=(6102,)),
+    ])
+
+    snapshot_api = emu.resolve(kernel, "CreateToolhelp32Snapshot")
+    close = emu.resolve(kernel, "CloseHandle")
+    snapshot = emu.call(snapshot_api, 0x06, 0)  # TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD
+    require_success(emu, int(snapshot != 0xFFFFFFFFFFFFFFFF), "CreateToolhelp32Snapshot")
+    try:
+        print("\n进程快照")
+        for row in snapshot_entries(emu, snapshot, scratch, 568, "Process32FirstW", "Process32NextW"):
+            (pid,) = DWORD.unpack_from(row, 8)
+            (threads,) = DWORD.unpack_from(row, 28)
+            (parent,) = DWORD.unpack_from(row, 32)
+            image = row[44:564].decode("utf-16-le", errors="replace").split("\0", 1)[0]
+            print(f"  PID {pid}, PPID {parent}, {threads} 个线程, {image}")
+        for row in snapshot_entries(emu, snapshot, scratch, 28, "Thread32First", "Thread32Next"):
+            (tid,) = DWORD.unpack_from(row, 8)
+            (owner,) = DWORD.unpack_from(row, 12)
+            print(f"  TID {tid} -> PID {owner}")
+    finally:
+        require_success(emu, emu.call(close, snapshot), "CloseHandle")
+
+    enum_processes = emu.resolve("psapi.dll", "EnumProcesses")
+    length = scratch + 768
+    require_success(emu, emu.call(enum_processes, scratch, 256, length), "EnumProcesses")
+    (size,) = DWORD.unpack(emu.read(length, DWORD.size))
+    pids = [pid for (pid,) in DWORD.iter_unpack(emu.read(scratch, size))]
+    print(f"psapi.dll!EnumProcesses -> {pids}")
+
+    open_process = emu.resolve(kernel, "OpenProcess")
+    query_image = emu.resolve(kernel, "QueryFullProcessImageNameW")
+    handle = emu.call(open_process, 0x1000, 0, 6000)  # PROCESS_QUERY_LIMITED_INFORMATION
+    require_success(emu, handle, "OpenProcess")
+    try:
+        emu.write(length, DWORD.pack(256))
+        require_success(emu, emu.call(query_image, handle, 0, scratch, length), "QueryFullProcessImageNameW")
+        (chars,) = DWORD.unpack(emu.read(length, DWORD.size))
+        path = emu.read(scratch, chars * 2).decode("utf-16-le")
+        print(f"kernel32.dll!QueryFullProcessImageNameW -> {path}")
+    finally:
+        require_success(emu, emu.call(close, handle), "CloseHandle")
 
 
 def show_file(emu: Emulator, scratch: int) -> None:
@@ -100,20 +166,21 @@ def show_signature(emu: Emulator, pe: Path, scratch: int) -> None:
 
 
 def main() -> None:
-    """运行两条演示链路，默认读取 assets 中的已签名测试 DLL。"""
+    """运行文件、签名及进程查询，默认读取 assets 中的已签名 DLL。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pe", type=Path, nargs="?", default=DEFAULT_PE, help="带内嵌签名的 EXE 或 DLL")
     args = parser.parse_args()
     if not args.pe.is_file():
         parser.error(f"找不到签名样本 {args.pe}")
 
-    emu = Emulator()
+    emu = Emulator(command_line=r"C:\demo\demo.exe")
     emu.configure_certificate_store("ROOT", ())
-    scratch = emu.allocate(512)
+    scratch = emu.allocate(1024)
     try:
         show_file(emu, scratch)
         print(f"\nPE 样本 {args.pe.name}")
         show_signature(emu, args.pe, scratch)
+        show_processes(emu, scratch)
     finally:
         emu.free(scratch)
 

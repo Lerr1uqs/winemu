@@ -115,6 +115,8 @@ impl Process {
 #[derive(Clone, Copy, Debug)]
 pub enum Builtin {
     ProcessId,
+    ProcessHandleId,
+    ProcessList,
     CurrentProcess,
     ProcessCreate(bool),
     WinExec,
@@ -267,6 +269,8 @@ impl Builtin {
     pub const EXPORTS: &'static [(&'static str, Self)] = &[
         ("GetCurrentProcessId", Self::ProcessId),
         ("GetCurrentProcess", Self::CurrentProcess),
+        ("GetProcessId", Self::ProcessHandleId),
+        ("K32EnumProcesses", Self::ProcessList),
         ("GetSystemInfo", Self::SystemInfo),
         ("GetNativeSystemInfo", Self::SystemInfo),
         ("IsProcessorFeaturePresent", Self::ProcessorFeature),

@@ -111,7 +111,23 @@ def command(request: CommandRequest) -> CommandResult:
 
 已装载的 guest COM DLL 可用 `emu.register_com_server(clsid, module)` 注册进程内类。注册后，`CoCreateInstance` 实际执行对应 DLL 的 `DllGetClassObject` 和 `IClassFactory::CreateInstance`。同时支持从 `USERPROFILE`、`APPDATA` 等 guest 配置解析 Known Folder，文件属性、目录创建和枚举使用虚拟文件系统，文件内容由 `mount_file` 提供的虚拟节点决定。
 
-Tool Help 的进程和线程快照取自调度器。进程查询只解析 WinEmu 自己的进程句柄，`ReadProcessMemory` 读取实际映射且可读的 guest 页。电脑名称和静态 UTC 时区来自虚拟 Windows，`GlobalMemoryStatusEx` 统计 guest 分配池的预留与提交。用 `emu.configure_volume("C:", capacity)` 为虚拟盘设置真实挂载配额，`GetDiskFreeSpaceEx` 根据已挂载字节报告剩余空间。SDK 用例的 C 盘配额为 64 MiB。
+电脑名称和静态 UTC 时区来自虚拟 Windows，`GlobalMemoryStatusEx` 统计 guest 分配池的预留与提交。用 `emu.configure_volume("C:", capacity)` 为虚拟盘设置真实挂载配额，`GetDiskFreeSpaceEx` 根据已挂载字节报告剩余空间。SDK 用例的 C 盘配额为 64 MiB。
+
+### 虚拟进程清单
+
+```python
+from winemu import Emulator, VirtualProcess
+
+emu = Emulator()
+emu.configure_processes([
+    VirtualProcess(6000, r"C:\demo\worker.exe", thread_ids=(6100, 6101)),
+    VirtualProcess(6001, r"C:\demo\helper.exe", parent_pid=6000, thread_ids=(6102,)),
+])
+```
+
+Tool Help 进程与线程快照包含当前 guest 的实际调度状态和配置的只读条目。`EnumProcesses` 返回同一清单的 PID。虚拟进程可用 `OpenProcess` 打开查询句柄，再用 `GetProcessId` 或 `QueryFullProcessImageNameW` 读取身份和路径。`ReadProcessMemory` 读取当前进程实际映射且可读的 guest 页。
+
+在仓库根目录运行 `uv run python examples/run_windows_apis.py` 可查看进程树、线程归属和映像路径，以及文件和签名接口的返回值。
 
 ### 虚拟设备清单
 

@@ -62,6 +62,16 @@ class RegistryType(IntEnum):
     QWORD = 11
 
 
+@dataclass(frozen=True)
+class VirtualProcess:
+    """供 Windows 进程及线程查询使用的 guest 元数据。"""
+
+    pid: int
+    image_path: str
+    parent_pid: int = 0
+    thread_ids: tuple[int, ...] = ()
+
+
 class ProcessExited(WinEmuError):
     """导出函数或 DLL 初始化中发生了进程退出。"""
 
@@ -389,6 +399,13 @@ class Emulator:
         """为虚拟盘设置容量和挂载配额。"""
         self._native.configure_volume(name, capacity)
 
+    def configure_processes(self, processes: Iterable[VirtualProcess]) -> None:
+        """在 guest 空闲时替换额外的虚拟进程及线程清单。"""
+        self._native.configure_processes([
+            (process.pid, process.image_path, process.parent_pid, process.thread_ids)
+            for process in processes
+        ])
+
     def mount_file(self, path: str, data: bytes) -> None:
         """将字节挂载到 guest 只读文件系统。"""
         self._native.mount_file(path, data)
@@ -471,5 +488,5 @@ class Emulator:
 
 __all__ = [
     "CallContext", "CommandRequest", "CommandResult", "Emulator", "EventLogEntry", "EventRecord", "Hive", "Instruction",
-    "Interceptor", "Module", "ProcessExited", "Protection", "RegistryType", "Service", "Trace", "WinEmuError",
+    "Interceptor", "Module", "ProcessExited", "Protection", "RegistryType", "Service", "Trace", "VirtualProcess", "WinEmuError",
 ]

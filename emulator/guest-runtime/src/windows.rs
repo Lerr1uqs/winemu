@@ -112,6 +112,18 @@ impl ApiRegistry {
                 Route::Builtin(builtin),
             )?;
         }
+        for (name, builtin) in [
+            ("EnumProcesses", Builtin::ProcessList),
+            ("EnumProcessModules", Builtin::ModuleList),
+            ("GetModuleFileNameExA", Builtin::ProcessImage(false)),
+            ("GetModuleFileNameExW", Builtin::ProcessImage(true)),
+        ] {
+            registry.register(
+                "psapi.dll",
+                Symbol::Name(name.into()),
+                Route::Builtin(builtin),
+            )?;
+        }
         Ok(registry)
     }
 
@@ -333,12 +345,14 @@ impl GuestRuntime {
     pub(crate) fn builtin(&mut self, api: Builtin) -> Result<Effect, Error> {
         let result = match api {
             Builtin::ProcessId => u64::from(PROCESS_ID),
+            Builtin::ProcessHandleId => self.process_handle_id()?,
+            Builtin::ProcessList => self.enum_processes()?,
             Builtin::CurrentProcess => u64::MAX,
             Builtin::KnownFolder | Builtin::LegacyFolder(_) => self.shell_folder(api)?,
             Builtin::ShellCombine(wide) => self.shell_combine(wide)?,
             Builtin::ShellRemoveFileSpec(wide) => self.shell_remove_file_spec(wide)?,
             Builtin::ModuleList => self.process_modules()?,
-            Builtin::ProcessOpen => self.open_current_process()?,
+            Builtin::ProcessOpen => self.open_process()?,
             Builtin::ProcessToken => self.open_process_token()?,
             Builtin::TokenInformation => self.token_information()?,
             Builtin::SidString => self.sid_string()?,
@@ -590,7 +604,9 @@ impl GuestRuntime {
         let parameter = self.win_arg(3)?;
         let flags = dword(self.win_arg(4)?);
         let out = self.win_arg(5)?;
-        let id = self.scheduler.next_id();
+        let id = self
+            .scheduler
+            .next_id(|candidate| self.processes.virtual_id(candidate));
         if flags & !0x1_0004 != 0 || stack_size > STACK_SIZE || entry == 0 || id - THREAD_ID >= 1024
         {
             self.set_last_error(87)?;
@@ -627,7 +643,8 @@ impl GuestRuntime {
         )?;
         let child = self.cpu.snapshot()?;
         self.cpu.restore(&parent)?;
-        self.scheduler.add(teb, stack_top, child, flags & 4 != 0);
+        self.scheduler
+            .add(id, teb, stack_top, child, flags & 4 != 0);
         self.thread_start.insert(id);
         self.record(GuestEvent::ThreadCreated(id));
         if out != 0 {

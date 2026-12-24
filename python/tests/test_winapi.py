@@ -8,7 +8,7 @@ from struct import pack, unpack
 
 import pytest
 
-from winemu import CallContext, Emulator, Hive, ProcessExited, Protection, WinEmuError
+from winemu import CallContext, Emulator, Hive, ProcessExited, Protection, VirtualProcess, WinEmuError
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -693,6 +693,113 @@ def test_toolhelp_snapshot_freezes_guest_threads() -> None:
     assert emu.call(thread_next, after, data) == 0
     assert emu.call(close, before) == 1
     assert emu.call(close, after) == 1
+
+
+def test_virtual_process_snapshot_and_psapi_share_guest_inventory() -> None:
+    """[TEST] 验证配置线程与实际调度线程编号不冲突，各枚举入口返回同一清单。"""
+    emu = Emulator()
+    kernel = "kernel32.dll"
+    pid = emu.call(emu.resolve(kernel, "GetCurrentProcessId"))
+    tid = emu.call(emu.resolve(kernel, "GetCurrentThreadId"))
+    emu.configure_processes([
+        VirtualProcess(7001, r"D:\fixture\helper.exe", parent_pid=7000),
+        VirtualProcess(7000, r"D:\fixture\worker.exe", parent_pid=pid, thread_ids=(tid + 1, 7100)),
+    ])
+    memory = emu.allocate(1024)
+    size = memory + 640
+    entry = emu.allocate(4096, Protection.READ_EXECUTE)
+    emu.write(entry, b"\xc3")  # [TEST] 可直接返回的 guest 线程入口。
+    assert emu.call(emu.resolve(kernel, "CreateThread"), 0, 0, entry, 0, 4, size)
+    assert unpack("<I", emu.read(size, 4)) == (tid + 2,)
+    make_snapshot = emu.resolve(kernel, "CreateToolhelp32Snapshot")
+    process_first = emu.resolve(kernel, "Process32FirstW")
+    process_next = emu.resolve(kernel, "Process32NextW")
+    thread_first = emu.resolve(kernel, "Thread32First")
+    thread_next = emu.resolve(kernel, "Thread32Next")
+    last_error = emu.resolve(kernel, "GetLastError")
+    snapshot = emu.call(make_snapshot, 6, 0)
+
+    emu.write(memory, pack("<I", 568))
+    # PROCESSENTRY32W 的 PID、线程计数和 PPID 分别位于 8、28 和 32。
+    for api, item in [
+        (process_first, (pid, 2, 0)),
+        (process_next, (7000, 2, pid)),
+        (process_next, (7001, 0, 7000)),
+    ]:
+        assert emu.call(api, snapshot, memory) == 1
+        assert unpack("<I16xII", emu.read(memory + 8, 28)) == item
+    assert emu.read(memory + 44, 22).decode("utf-16-le") == "helper.exe\0"
+    assert emu.call(process_next, snapshot, memory) == 0
+    assert emu.call(last_error) == 18
+
+    emu.write(memory, pack("<I", 28))
+    for api, row in [
+        (thread_first, (tid, pid)),
+        (thread_next, (tid + 2, pid)),
+        (thread_next, (tid + 1, 7000)),
+        (thread_next, (7100, 7000)),
+    ]:
+        assert emu.call(api, snapshot, memory) == 1
+        assert unpack("<II", emu.read(memory + 8, 8)) == row
+    assert emu.call(thread_next, snapshot, memory) == 0
+
+    emu.write(memory, b"\xa5" * 12)
+    assert emu.call(emu.resolve("psapi.dll", "EnumProcesses"), memory, 9, size) == 1
+    assert unpack("<I", emu.read(size, 4)) == (8,)
+    assert emu.read(memory, 12) == pack("<II", pid, 7000) + b"\xa5" * 4
+    assert emu.call(emu.resolve(kernel, "K32EnumProcesses"), memory, 12, size) == 1
+    assert unpack("<III", emu.read(memory, 12)) == (pid, 7000, 7001)
+
+
+def test_virtual_process_query_handles_and_snapshots_keep_their_views() -> None:
+    """[TEST] 已打开的句柄和快照保留数据，重新配置只影响后续查询。"""
+    emu = Emulator()
+    path = r"D:\fixture\worker.exe"
+    emu.configure_processes([VirtualProcess(7000, path, thread_ids=(7100,))])
+    kernel = "kernel32.dll"
+    open_process = emu.resolve(kernel, "OpenProcess")
+    query = emu.resolve(kernel, "QueryFullProcessImageNameW")
+    get_pid = emu.resolve(kernel, "GetProcessId")
+    make_snapshot = emu.resolve(kernel, "CreateToolhelp32Snapshot")
+    process_first = emu.resolve(kernel, "Process32FirstW")
+    process_next = emu.resolve(kernel, "Process32NextW")
+    close = emu.resolve(kernel, "CloseHandle")
+    last_error = emu.resolve(kernel, "GetLastError")
+    memory = emu.allocate(1024)
+    size = memory + 640
+    snapshot = emu.call(make_snapshot, 2, 0)
+    with pytest.raises(ValueError, match="唯一"):
+        emu.configure_processes([VirtualProcess(7000, path, thread_ids=(7000,))])
+    handle = emu.call(open_process, 0x1000, 0, 7000)
+    assert handle and emu.call(get_pid, handle) == 7000
+    assert emu.call(open_process, 0x1010, 0, 7000) == 0
+    assert emu.call(last_error) == 5
+    read = emu.resolve(kernel, "ReadProcessMemory")
+    assert emu.call(read, handle, memory, memory, 4, 0) == 0
+    assert emu.call(last_error) == 5
+
+    emu.configure_processes([])
+    assert emu.call(open_process, 0x1000, 0, 7000) == 0
+    assert emu.call(last_error) == 87
+    emu.write(memory, pack("<I", 568))
+    assert emu.call(process_first, snapshot, memory) == 1
+    assert emu.call(process_next, snapshot, memory) == 1
+    assert unpack("<I", emu.read(memory + 8, 4)) == (7000,)
+    after = emu.call(make_snapshot, 2, 0)
+    assert emu.call(process_first, after, memory) == 1
+    assert emu.call(process_next, after, memory) == 0
+
+    emu.write(memory, b"\xa5" * 64)
+    emu.write(size, pack("<I", len(path)))
+    assert emu.call(query, handle, 0, memory, size) == 0
+    assert emu.call(last_error) == 122
+    assert emu.read(memory, 64) == b"\xa5" * 64
+    emu.write(size, pack("<I", len(path) + 1))
+    assert emu.call(query, handle, 0, memory, size) == 1
+    assert unpack("<I", emu.read(size, 4)) == (len(path),)
+    assert emu.read(memory, (len(path) + 1) * 2).decode("utf-16-le") == path + "\0"
+    for item in (snapshot, after, handle):
+        assert emu.call(close, item) == 1
 
 
 def test_virtual_computer_name_and_memory_usage() -> None:

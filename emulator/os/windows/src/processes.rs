@@ -1,17 +1,21 @@
-//! Guest 内的命令进程句柄和同步匿名管道。
+//! Guest 内的进程清单、命令进程句柄和同步匿名管道。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 use zerocopy::{
     Immutable, IntoBytes,
     byteorder::little_endian::{U32, U64},
 };
 
-use crate::snapshot::Snapshot;
+use crate::{PROCESS_ID, snapshot::Snapshot};
 
 pub const PROCESS_VM_READ: u32 = 0x10;
 pub const PROCESS_QUERY_INFORMATION: u32 = 0x400;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+pub const PROCESS_QUERY: u32 = PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
 
 pub const STDOUT: u64 = 0x3000_0001;
 pub const STDERR: u64 = 0x3000_0002;
@@ -26,12 +30,42 @@ pub struct ProcessInformation {
     thread_id: U32,
 }
 
+/// 脚本配置的虚拟进程身份、映像和可枚举线程。
+#[derive(Debug)]
+pub struct VirtualProcess {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub image_path: String,
+    pub thread_ids: Vec<u32>,
+}
+
+impl VirtualProcess {
+    /// Windows 快照中的映像名不含目录。
+    #[must_use]
+    pub fn image_name(&self) -> &str {
+        self.image_path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+    }
+}
+
 enum Handle {
-    Process(u32),
+    Process {
+        id: u32,
+        code: u32,
+    },
     CurrentProcess(u32),
+    VirtualProcess {
+        process: Arc<VirtualProcess>,
+        access: u32,
+    },
     Token(u32),
     Snapshot(Box<Snapshot>),
-    Thread(u32),
+    Thread {
+        id: u32,
+        code: u32,
+    },
     Pipe {
         id: u64,
         write: bool,
@@ -51,6 +85,8 @@ pub struct Processes {
     pipes: BTreeMap<u64, Pipe>,
     next_handle: u64,
     next_process: u32,
+    inventory: BTreeMap<u32, Arc<VirtualProcess>>,
+    virtual_ids: BTreeSet<u32>,
 }
 
 impl Default for Processes {
@@ -61,6 +97,8 @@ impl Default for Processes {
             pipes: BTreeMap::new(),
             next_handle: 0x5000_0000,
             next_process: 0x8000,
+            inventory: BTreeMap::new(),
+            virtual_ids: BTreeSet::new(),
         }
     }
 }
@@ -69,9 +107,18 @@ impl Default for Processes {
 impl Processes {
     /// 发布一个可等待的已完成命令和其主线程。
     pub fn completed(&mut self, code: u32) -> ProcessInformation {
-        let process = self.insert(Handle::Process(code));
-        let thread = self.insert(Handle::Thread(code));
+        while self.virtual_id(self.next_process) || self.virtual_id(self.next_process + 1) {
+            self.next_process += 2;
+        }
         let process_id = self.next_process;
+        let process = self.insert(Handle::Process {
+            id: process_id,
+            code,
+        });
+        let thread = self.insert(Handle::Thread {
+            id: process_id + 1,
+            code,
+        });
         self.next_process += 2;
         ProcessInformation {
             process: process.into(),
@@ -85,15 +132,13 @@ impl Processes {
     #[must_use]
     pub fn exit_code(&self, handle: u64, thread: bool) -> Option<u32> {
         match self.handles.get(&handle)? {
-            Handle::Process(code) if !thread => Some(*code),
-            Handle::CurrentProcess(access)
-                if !thread
-                    && access & (PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)
-                        != 0 =>
+            Handle::Process { code, .. } if !thread => Some(*code),
+            Handle::CurrentProcess(access) | Handle::VirtualProcess { access, .. }
+                if !thread && access & PROCESS_QUERY != 0 =>
             {
                 Some(259)
             }
-            Handle::Thread(code) if thread => Some(*code),
+            Handle::Thread { code, .. } if thread => Some(*code),
             _ => None,
         }
     }
@@ -103,8 +148,91 @@ impl Processes {
     pub fn is_signaled(&self, handle: u64) -> bool {
         matches!(
             self.handles.get(&handle),
-            Some(Handle::Process(_) | Handle::Thread(_))
+            Some(Handle::Process { .. } | Handle::Thread { .. })
         )
+    }
+
+    /// 替换配置中的虚拟进程。打开的句柄继续引用打开时的进程元数据。
+    ///
+    /// # Errors
+    /// PID、TID 必须非零且互不冲突，映像路径必须提供有效的文件名。
+    pub fn configure_virtual(
+        &mut self,
+        processes: Vec<VirtualProcess>,
+        guest_thread_exists: impl Fn(u32) -> bool,
+    ) -> Result<(), &'static str> {
+        let mut entries = BTreeMap::new();
+        let mut ids = BTreeSet::new();
+        for process in processes {
+            if process.image_name().is_empty() || process.image_path.contains('\0') {
+                return Err("虚拟进程的映像路径必须含有文件名且不能包含 NUL");
+            }
+            for id in std::iter::once(process.pid).chain(process.thread_ids.iter().copied()) {
+                if id == 0 || id == PROCESS_ID || guest_thread_exists(id) || !ids.insert(id)
+                    || self.handles.values().any(|handle| matches!(handle,
+                        Handle::Process { id: issued, .. } | Handle::Thread { id: issued, .. } if *issued == id))
+                {
+                    return Err("虚拟进程 PID/TID 必须非零、唯一且与现有 guest 对象不冲突");
+                }
+            }
+            entries.insert(process.pid, Arc::new(process));
+        }
+        self.inventory = entries;
+        self.virtual_ids = ids;
+        Ok(())
+    }
+
+    /// 供实际 guest 线程与命令进程避开已经配置的虚拟编号。
+    #[must_use]
+    pub fn virtual_id(&self, id: u32) -> bool {
+        self.virtual_ids.contains(&id)
+    }
+
+    /// 按固定 PID 顺序借出虚拟进程清单。
+    pub fn virtual_processes(&self) -> impl Iterator<Item = &VirtualProcess> {
+        self.inventory.values().map(Arc::as_ref)
+    }
+
+    /// 打开一个指向已知虚拟进程的查询句柄。
+    ///
+    /// # Errors
+    /// 未配置的 PID 返回 87，超出查询权限的访问返回 5。
+    pub fn open_virtual(&mut self, pid: u32, access: u32) -> Result<u64, u32> {
+        let process = Arc::clone(self.inventory.get(&pid).ok_or(87_u32)?);
+        if access & !PROCESS_QUERY != 0 {
+            return Err(5);
+        }
+        Ok(self.insert(Handle::VirtualProcess { process, access }))
+    }
+
+    /// 返回模拟自身或虚拟进程的查询权限，以及虚拟进程数据。
+    #[must_use]
+    pub fn query_view(&self, handle: u64) -> Option<(u32, Option<&VirtualProcess>)> {
+        if let Some(access) = self.current_access(handle) {
+            return Some((access, None));
+        }
+        if let Handle::VirtualProcess { process, access } = self.handles.get(&handle)? {
+            return Some((*access, Some(process)));
+        }
+        None
+    }
+
+    /// 从可查询的进程句柄取 PID，包括已完成的命令进程。
+    ///
+    /// # Errors
+    /// 无效句柄返回 6，缺少查询权限返回 5。
+    pub fn process_id(&self, handle: u64) -> Result<u32, u32> {
+        if let Some((access, process)) = self.query_view(handle) {
+            return if access & PROCESS_QUERY != 0 {
+                Ok(process.map_or(PROCESS_ID, |process| process.pid))
+            } else {
+                Err(5)
+            };
+        }
+        match self.handles.get(&handle) {
+            Some(Handle::Process { id, .. }) => Ok(*id),
+            _ => Err(6),
+        }
     }
 
     /// 为模拟进程自身分配一个独立句柄。
@@ -256,9 +384,10 @@ impl Processes {
                 true
             }
             Some(
-                Handle::Process(_)
-                | Handle::Thread(_)
+                Handle::Process { .. }
+                | Handle::Thread { .. }
                 | Handle::CurrentProcess(_)
+                | Handle::VirtualProcess { .. }
                 | Handle::Token(_)
                 | Handle::Snapshot(_),
             ) => true,

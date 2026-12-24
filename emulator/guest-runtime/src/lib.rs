@@ -29,6 +29,7 @@ pub use loader::Module;
 pub use memory::Protection;
 pub use winemu_backend_unicorn::{Instruction, Register};
 pub use winemu_pe::Symbol;
+pub use winemu_windows::processes::VirtualProcess;
 pub use winemu_windows::registry::Value as RegistryValue;
 
 use scheduler::{QUANTUM, Scheduler};

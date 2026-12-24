@@ -15,7 +15,7 @@ use pyo3::{
 };
 use winemu_guest_runtime::{
     CommandOutput, Error, Event, GuestEvent, GuestRuntime, Module, Protection, Register,
-    RegistryValue, Symbol,
+    RegistryValue, Symbol, VirtualProcess,
 };
 
 create_exception!(_winemu, WinEmuError, PyRuntimeError);
@@ -376,6 +376,20 @@ impl PyRuntime {
     /// 设置 guest 盘配额，用于挂载和 Win32 空间查询。
     fn configure_volume(&mut self, name: &str, capacity: u64) -> PyResult<()> {
         self.0.configure_volume(name, capacity).map_err(project)
+    }
+
+    /// 将 Python 虚拟进程清单投影到 Rust 的进程模型。
+    fn configure_processes(&mut self, entries: Vec<(u32, String, u32, Vec<u32>)>) -> PyResult<()> {
+        let processes = entries
+            .into_iter()
+            .map(|(pid, image_path, parent_pid, thread_ids)| VirtualProcess {
+                pid,
+                image_path,
+                parent_pid,
+                thread_ids,
+            })
+            .collect();
+        self.0.configure_processes(processes).map_err(project)
     }
 
     /// 以脚本提供的内容挂载 virtual Windows 文件。

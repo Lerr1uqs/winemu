@@ -5,7 +5,7 @@ use zerocopy::{
     byteorder::little_endian::{U16, U32, U64},
 };
 
-/// Windows x64 PROCESSENTRY32W。大小为 568 字节，含 Win64 结构体填充。
+/// Windows x64 `PROCESSENTRY32W`。大小为 568 字节，含 Win64 结构体填充。
 #[derive(Immutable, IntoBytes)]
 #[repr(C)]
 pub struct ProcessEntry {
@@ -25,6 +25,7 @@ pub struct ProcessEntry {
 
 pub struct ProcessEntryArgs<'a> {
     pub id: u32,
+    pub parent_id: u32,
     pub threads: u32,
     pub image: &'a str,
 }
@@ -45,7 +46,7 @@ impl ProcessEntry {
             default_heap: U64::ZERO,
             module_id: U32::ZERO,
             thread_count: args.threads.into(),
-            parent_id: U32::ZERO,
+            parent_id: args.parent_id.into(),
             base_priority: 8.into(),
             flags: U32::ZERO,
             image,
@@ -90,8 +91,8 @@ impl ThreadEntry {
 
 /// 一份不可变快照，进程和线程枚举各有自己的游标。
 pub struct Snapshot {
-    process: Option<ProcessEntry>,
-    process_visited: bool,
+    processes: Vec<ProcessEntry>,
+    process_next: usize,
     threads: Vec<ThreadEntry>,
     thread_next: Option<usize>,
 }
@@ -99,10 +100,10 @@ pub struct Snapshot {
 impl Snapshot {
     /// 冻结创建时刻的 guest 条目。
     #[must_use]
-    pub fn new(process: Option<ProcessEntry>, threads: Vec<ThreadEntry>) -> Self {
+    pub fn new(processes: Vec<ProcessEntry>, threads: Vec<ThreadEntry>) -> Self {
         Self {
-            process,
-            process_visited: false,
+            processes,
+            process_next: 0,
             threads,
             thread_next: None,
         }
@@ -111,13 +112,11 @@ impl Snapshot {
     /// 从进程快照取下一条，First 会把进程游标重置。
     pub fn process(&mut self, first: bool) -> Option<&ProcessEntry> {
         if first {
-            self.process_visited = false;
+            self.process_next = 0;
         }
-        if self.process_visited {
-            return None;
-        }
-        self.process_visited = true;
-        self.process.as_ref()
+        let entry = self.processes.get(self.process_next)?;
+        self.process_next += 1;
+        Some(entry)
     }
 
     /// 从线程快照取下一条，First 会把线程游标重置。

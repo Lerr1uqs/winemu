@@ -75,19 +75,35 @@ impl Scheduler {
     }
 
     /// 为新线程分配确定性线程号。
-    pub(crate) fn next_id(&self) -> u32 {
-        self.next
+    pub(crate) fn next_id(&self, reserved: impl Fn(u32) -> bool) -> u32 {
+        let mut candidate = self.next;
+        while reserved(candidate) {
+            candidate += 1;
+        }
+        candidate
+    }
+
+    /// 检查脚本配置的身份是否与调度器已分配的线程号冲突。
+    pub(crate) fn owns_thread_id(&self, id: u32) -> bool {
+        self.threads.contains_key(&id)
     }
 
     /// 登记已初始化的线程 CPU 上下文和 guest 句柄。
-    pub(crate) fn add(&mut self, teb: u64, stack_top: u64, body: CpuState, suspended: bool) {
+    pub(crate) fn add(
+        &mut self,
+        id: u32,
+        teb: u64,
+        stack_top: u64,
+        body: CpuState,
+        suspended: bool,
+    ) {
         let state = if suspended {
             State::Suspended(body)
         } else {
             State::Ready(body)
         };
         self.threads.insert(
-            self.next,
+            id,
             Thread {
                 state,
                 handle_open: true,
@@ -95,7 +111,7 @@ impl Scheduler {
                 stack_top,
             },
         );
-        self.next += 1;
+        self.next = id + 1;
     }
 
     /// 开始主线程的一次脚本入口。
