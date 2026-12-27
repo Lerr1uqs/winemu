@@ -8,7 +8,7 @@ from struct import pack, unpack
 
 import pytest
 
-from winemu import CallContext, Emulator, Hive, ProcessExited, Protection, VirtualProcess, WinEmuError
+from winemu import CallContext, Emulator, Hive, InventoryConfig, ProcessExited, Protection, VirtualProcess, WinEmuError
 from winemu._native_heap import heap_evidence
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,8 +28,7 @@ def pe_images(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def test_wmi_executable_uses_shared_guest_inventory(pe_images: Path) -> None:
     """[TEST] 原生 EXE 经 COM vtable 查询，检查 VARIANT、枚举和配置回读。"""
-    emu = Emulator(environment={"SYSTEMROOT": r"D:\WinEmu Test"})
-    emu.enable_wmi_inventory()
+    emu = Emulator(environment={"SYSTEMROOT": r"D:\WinEmu Test"}, inventory=InventoryConfig(wmi=True))
     executable = emu.load(pe_images / "wmi.exe")
     assert emu.run(executable) == 0
 
@@ -66,8 +65,7 @@ def test_virtual_firmware_reports_size_and_bounded_contents() -> None:
 
 def test_tpm_context_capability_and_bounded_responses() -> None:
     """[TEST] 验证 TBS 句柄、长度约定和虚拟 TPM 设备分页协议。"""
-    emu = Emulator()
-    emu.enable_tpm_inventory()
+    emu = Emulator(inventory=InventoryConfig(tpm=True))
     create = emu.resolve("tbs.dll", "Tbsi_Context_Create")
     submit = emu.resolve("tbs.dll", "Tbsip_Submit_Command")
     close = emu.resolve("tbs.dll", "Tbsip_Context_Close")

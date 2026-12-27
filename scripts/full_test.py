@@ -37,6 +37,8 @@ def main(system32: Path | None, keep_logs: bool) -> None:
 
     commands = (
         ("install", ["uv", "sync", "--locked", "--reinstall-package", "winemu"]),
+        ("python-format", ["uv", "run", "--no-sync", "ruff", "format", "--check", "cases"]),
+        ("python-lint", ["uv", "run", "--no-sync", "ruff", "check", "cases"]),
         ("rust", ["rtk", "cargo", "test", "--workspace"]),
         ("python", ["uv", "run", "--no-sync", "pytest", "-q"]),
     )

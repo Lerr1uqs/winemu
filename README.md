@@ -21,6 +21,8 @@ uv run python examples/run_fixture.py --human
 uv run python scripts/full_test.py --keep-logs
 ```
 
+全量测试会用 Ruff 检查 `cases/` 的格式和 100 字符行宽。多行调用每个参数占一行，保留末尾逗号。用 `uv run ruff format cases` 整理格式。
+
 执行示例默认把 JSON 写到 `build/reports/`，标准输出只打印一行报告路径，便于 Agent 直接读取文件。加 `--human` 或 `-m` 会在终端显示结果，并用颜色区分 API、返回值和执行状态。两种模式都可以用 `--report PATH` 指定 JSON 输出路径。
 
 ### Windows 系统库资源
@@ -66,7 +68,7 @@ uv run python scripts/build_fixtures.py
 uv run python cases/turing_sdk.py --occupy-with build/fixtures/leaf.dll --human
 ```
 
-此用例在 Python 中补齐命中的 Windows CRT 和同步 API。时间查询由宿主时钟提供，虚拟时钟待实现。其余导入若被实际调用会带模块名、API 和 caller 报错。直接使用本机完整 System32 时，依赖 `kernel32.dll` 的延迟导入仍待支持。
+此用例用 `TuringGuestFactory` 创建独立 guest，并在 Python 中补齐 SDK 启动所调用的 Win32 接口，包括环境块、UTF-8 转换、FLS 和临界区。时间查询由宿主时钟提供，Base64 转换由 `crypt32.dll` 的兼容入口提供。其余缺失导入若被实际调用会报告 DLL、符号和调用方。直接使用本机完整 System32 时，依赖 `kernel32.dll` 的延迟导入仍待支持。
 
 在同一个脚本里可以逐项运行 DLL 注册的回调，检查实际触发的 Windows 接口。
 
@@ -164,11 +166,12 @@ Tool Help 进程与线程快照包含当前 guest 的实际调度状态和配置
 ### 虚拟设备清单
 
 ```python
-from winemu import Emulator
+from winemu import Emulator, InventoryConfig
 
-emu = Emulator(environment={"SYSTEMROOT": r"D:\WinEmu"})
-emu.enable_wmi_inventory()
-emu.enable_tpm_inventory()
+emu = Emulator(
+    environment={"SYSTEMROOT": r"D:\WinEmu"},
+    inventory=InventoryConfig(wmi=True, tpm=True),
+)
 ```
 
 - WMI 支持本地 `ROOT\CIMV2` 的只读 `SELECT … FROM …` 和数字等值过滤。可查询虚拟计算机、系统目录、主板、机箱、磁盘和内存清单。`SYSTEMROOT` 同时影响 WMI 和 `GetSystemDirectoryW`。WMI COM 对象支持引用计数、枚举和属性 VARIANT，OLE Automation 的字符串和 VARIANT 接口支持名称与序号导入。
@@ -177,7 +180,7 @@ emu.enable_tpm_inventory()
 - `EnumDisplayDevicesW` 提供虚拟显示适配器和显示器，`GetKeyboardLayoutList` 提供预装的 en-US 输入区域。
 - 本地桌面提供只读句柄、线程桌面查询和名称回读，用 `CloseDesktop` 释放应用打开的句柄。
 - `GetAdaptersAddresses` 枚举 WinEmu 的 IPv4 回环设备，按标志提供地址和前缀链表。
-- `enable_setupapi_inventory()` 提供虚拟磁盘接口和设备属性。`enable_dxgi_inventory()` 用同一份 User32 显示模型提供 DXGI 工厂和适配器描述。
+- `InventoryConfig(setupapi=True)` 提供虚拟磁盘接口和设备属性。`InventoryConfig(dxgi=True)` 用同一份 User32 显示模型提供 DXGI 工厂和适配器描述。
 - `configure_event_log()` 和 `configure_services()` 从脚本配置本地事件及服务。Win32 事件句柄保留独立读位置，服务管理器支持状态枚举和配置查询。内置进程令牌提供当前虚拟账户的 SID 和提权状态。
 - `enable_deterministic_guids()` 为该虚拟机设置可重放 GUID 命名空间。`enable_native_pointer_codec()` 从显式传入的 Windows `ntdll.dll` 路径调用原生指针编解码。编码值使用独立 guest 的进程 cookie。
 - `configure_certificate_store()` 管理 guest 证书存储。内嵌 PKCS#7 解析只读取 guest 文件，签名解析结果来自实际数据。`configure_authenticode_verifier()` 可配置 `osslsigncode` 对实际 PE 文件做离线验证，信任锚来自 `ROOT` 存储。

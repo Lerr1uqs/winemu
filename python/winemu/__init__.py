@@ -1,6 +1,6 @@
 """Windows x64 PE 执行、补环境及观测接口。"""
 
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -70,6 +70,16 @@ class VirtualProcess:
     image_path: str
     parent_pid: int = 0
     thread_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class InventoryConfig:
+    """构造 guest 时启用的设备与系统清单提供者。"""
+
+    wmi: bool = False
+    tpm: bool = False
+    setupapi: bool = False
+    dxgi: bool = False
 
 
 class ProcessExited(WinEmuError):
@@ -218,9 +228,12 @@ class Emulator:
         command_line: str | None = None,
         current_directory: str | None = None,
         api_sets: Mapping[str, str] | None = None,
-    ):
-        """设置明确授权的 DLL 搜索路径、环境、命令行和 API-set 来源。"""
+        inventory: InventoryConfig = InventoryConfig(),
+        native_heap_system32: PathArg | None = None,
+    ) -> None:
+        """设置 guest 的 DLL 路径、环境和需要在装载前启用的提供者。"""
         self._native = NativeRuntime()
+        self._native_heap_asset: str | None = None
         self._apis: list[ApiHook] = []
         self._command: Callable[[CommandRequest], CommandResult] | None = None
         self._com: ComServers | None = None
@@ -248,6 +261,17 @@ class Emulator:
         if api_sets is not None:
             for contract, host in api_sets.items():
                 self._native.api_set(contract, host)
+        # 原生堆先建立系统库状态，再让设备提供者注册跳板和分配 guest 对象。
+        if native_heap_system32 is not None:
+            self.enable_native_heap(native_heap_system32)
+        if inventory.wmi:
+            self.enable_wmi_inventory()
+        if inventory.tpm:
+            self.enable_tpm_inventory()
+        if inventory.setupapi:
+            self.enable_setupapi_inventory()
+        if inventory.dxgi:
+            self.enable_dxgi_inventory()
 
     @property
     def modules(self) -> list[Module]:
@@ -355,6 +379,11 @@ class Emulator:
         """在装载调用方前，从所给 ntdll 路径配置原生指针编解码。"""
         install_native_pointer_codec(self, ntdll)
 
+    @property
+    def native_heap_asset(self) -> str | None:
+        """返回该实例实际启用的原生堆系统库清单摘要。"""
+        return self._native_heap_asset
+
     def enable_native_heap(self, system32: PathArg) -> str:
         """在装载应用前启用真实堆，并返回用于报告的系统库清单摘要。"""
         from .system_libraries import SystemLibraries
@@ -362,7 +391,8 @@ class Emulator:
         directory = Path(system32)
         payload = SystemLibraries.from_system32(directory, native_heap=True)
         self._native.enable_native_heap(directory)
-        return payload.version
+        self._native_heap_asset = payload.version
+        return self._native_heap_asset
 
     def enable_deterministic_guids(self, namespace: UUID) -> None:
         """在当前 guest 中启用依命名空间重放的 COM GUID 序列。"""
@@ -448,7 +478,7 @@ class Emulator:
         self._native.seed_registry(hive, path, name, kind, data)
 
     @contextmanager
-    def trace(self, start: int = 0, end: int = 0xFFFFFFFFFFFFFFFF, *, limit: int = 100_000) -> Iterator[Trace]:
+    def trace(self, start: int = 0, end: int = 0xFFFFFFFFFFFFFFFF, *, limit: int = 100_000) -> Generator[Trace, None, None]:
         """采集给定地址范围的指令、线程号和截断数量。"""
         trace = Trace()
         self._native.start_trace(start, end, limit)
@@ -497,5 +527,6 @@ class Emulator:
 
 __all__ = [
     "CallContext", "CommandRequest", "CommandResult", "Emulator", "EventLogEntry", "EventRecord", "Hive", "Instruction",
-    "Interceptor", "Module", "ProcessExited", "Protection", "RegistryType", "Service", "Trace", "VirtualProcess", "WinEmuError",
+    "Interceptor", "InventoryConfig", "Module", "ProcessExited", "Protection", "RegistryType", "Service", "Trace",
+    "VirtualProcess", "WinEmuError",
 ]
