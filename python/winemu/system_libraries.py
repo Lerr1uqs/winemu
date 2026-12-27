@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
@@ -12,15 +11,18 @@ import os
 from pathlib import Path
 import re
 from struct import unpack
-import sys
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 
+import click
+
 ASSET_ID = "windows-x64-system32"
 _REQUIRED = frozenset(("ntdll.dll",))
-_ALLOWED = _REQUIRED | {"apisetschema.dll"}
+_POINTER_CODEC = _REQUIRED | {"apisetschema.dll"}
+_NATIVE_HEAP = _POINTER_CODEC | {"kernel32.dll", "kernelbase.dll"}
+_ALLOWED = _NATIVE_HEAP
 _MANIFEST = "manifest.json"
 _MAX_FILE = 16 * 1024 * 1024
 _MAX_ARCHIVE = 32 * 1024 * 1024
@@ -86,12 +88,13 @@ class SystemLibraries:
     files: dict[str, bytes]
 
     @classmethod
-    def from_system32(cls, directory: Path) -> SystemLibraries:
+    def from_system32(cls, directory: Path, *, native_heap: bool = False) -> SystemLibraries:
         """只从同一个 Windows 目录复制当前有明确用途的 DLL。"""
         files: dict[str, bytes] = {}
+        allowed = _NATIVE_HEAP if native_heap else _POINTER_CODEC
         for path in directory.iterdir():
             name = path.name.lower()
-            if name in _ALLOWED and path.is_file():
+            if name in allowed and path.is_file():
                 if name in files:
                     raise AssetError(f"System32 含有多个同名系统库：{name}")
                 files[name] = _read_limited(path, _MAX_FILE)
@@ -101,7 +104,10 @@ class SystemLibraries:
             "arch": "amd64",
             "members": {name: {"size": len(data), "sha256": _digest(data)} for name, data in files.items()},
         })
-        return cls.checked(manifest, files)
+        payload = cls.checked(manifest, files)
+        if native_heap:
+            payload.require_native_heap()
+        return payload
 
     @classmethod
     def checked(cls, manifest: bytes, files: dict[str, bytes]) -> SystemLibraries:
@@ -111,13 +117,19 @@ class SystemLibraries:
         if metadata.get("schema") != 1 or metadata.get("asset_id") != ASSET_ID or metadata.get("arch") != "amd64":
             raise AssetError("不支持的系统库清单版本或体系结构")
         if not isinstance(members, dict) or set(members) != set(files) or not _REQUIRED <= files.keys() <= _ALLOWED:
-            raise AssetError("系统库清单必须包含 ntdll.dll，且仅允许附带 apisetschema.dll")
+            raise AssetError("系统库清单必须包含 ntdll.dll，其他成员须来自系统库白名单")
         for name, data in files.items():
             expected = {"size": len(data), "sha256": _digest(data)}
             if len(data) > _MAX_FILE or members[name] != expected:
                 raise AssetError(f"系统库文件大小或 SHA-256 校验失败：{name}")
             _check_dll(name, data)
         return cls(manifest, files)
+
+    def require_native_heap(self) -> None:
+        """检查当前资产是否包含真实堆路径所需的整组系统库。"""
+        missing = _NATIVE_HEAP - self.files.keys()
+        if missing:
+            raise AssetError(f"原生堆缺少系统库 {'、'.join(sorted(missing))}")
 
     @property
     def version(self) -> str:
@@ -201,7 +213,7 @@ def cache_root() -> Path:
 
 
 def _cached_payload(directory: Path) -> SystemLibraries:
-    """重新验证缓存清单和它的两个允许成员。"""
+    """重新验证缓存清单和它的系统库成员。"""
     system32 = directory / "System32"
     members = tuple(system32.iterdir())
     if any(path.name not in _ALLOWED or not path.is_file() for path in members):
@@ -296,45 +308,88 @@ def _download(lock: ReleaseLock) -> bytes:
         return response.read(lock.bundle_size + 1)
 
 
+@click.group(help=__doc__)
+@click.option("--cache", type=click.Path(path_type=Path, file_okay=False), default=cache_root,
+              help="覆盖系统库缓存目录")
+@click.pass_context
+def _cli(context: click.Context, cache: Path) -> None:
+    """把统一的缓存位置传给资源子命令。"""
+    context.obj = cache
+
+
+def _verified_cache(cache: Path) -> tuple[Path, SystemLibraries]:
+    """读取并校验当前选中的系统库缓存。"""
+    active = _active_directory(cache)
+    if active is None:
+        raise AssetError("当前缓存尚未安装 Windows x64 系统库")
+    return active, _cached_payload(active)
+
+
+@_cli.command("import")
+@click.option("--system32", type=click.Path(path_type=Path, file_okay=False), required=True)
+@click.option("--native-heap", is_flag=True, help="同时导入真实堆路径所需的系统库")
+@click.pass_obj
+def _import_command(cache: Path, system32: Path, native_heap: bool) -> None:
+    """从同一份 Windows x64 System32 导入。"""
+    click.echo(install(SystemLibraries.from_system32(system32, native_heap=native_heap), cache))
+
+
+@_cli.command("check")
+@click.pass_obj
+def _check_command(cache: Path) -> None:
+    """离线复核当前缓存。"""
+    _, payload = _verified_cache(cache)
+    click.echo(f"{ASSET_ID} {payload.version}")
+    for name in sorted(payload.files):
+        click.echo(f"{name} {len(payload.files[name])} {_digest(payload.files[name])}")
+
+
+@_cli.command("print-root")
+@click.pass_obj
+def _print_root_command(cache: Path) -> None:
+    """打印已校验的 System32 路径。"""
+    active, _ = _verified_cache(cache)
+    click.echo(active / "System32")
+
+
+@_cli.command("pack")
+@click.option("--output", type=click.Path(path_type=Path, dir_okay=False), required=True)
+@click.option("--release-url", help="支持下载的授权 HTTPS Release URL")
+@click.pass_obj
+def _pack_command(cache: Path, output: Path, release_url: str | None) -> None:
+    """从已验证缓存构建 ZIP 和锁文件。"""
+    _, payload = _verified_cache(cache)
+    click.echo(_pack(payload, output, release_url))
+
+
+@_cli.command("install")
+@click.option("--lock", "lock_path", type=click.Path(path_type=Path, dir_okay=False), required=True)
+@click.option("--bundle", type=click.Path(path_type=Path, dir_okay=False), required=True)
+@click.pass_obj
+def _install_command(cache: Path, lock_path: Path, bundle: Path) -> None:
+    """校验并离线安装 ZIP。"""
+    lock = ReleaseLock.read(lock_path)
+    click.echo(install(SystemLibraries.from_zip(_read_limited(bundle, lock.bundle_size), lock), cache))
+
+
+@_cli.command("download")
+@click.option("--lock", "lock_path", type=click.Path(path_type=Path, dir_okay=False), required=True)
+@click.pass_obj
+def _download_command(cache: Path, lock_path: Path) -> None:
+    """按锁文件下载并校验系统库。"""
+    lock = ReleaseLock.read(lock_path)
+    click.echo(install(SystemLibraries.from_zip(_download(lock), lock), cache))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """提供独立于 wheel 的系统库资源命令。"""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache", type=Path, default=cache_root(), help="覆盖系统库缓存目录")
-    actions = parser.add_subparsers(dest="action", required=True)
-    actions.add_parser("import", help="从同一份 Windows x64 System32 导入").add_argument("--system32", type=Path, required=True)
-    actions.add_parser("check", help="离线复核当前缓存")
-    actions.add_parser("print-root", help="打印已校验的 System32 路径")
-    pack = actions.add_parser("pack", help="从已验证缓存构建 ZIP 和锁文件")
-    pack.add_argument("--output", type=Path, required=True)
-    pack.add_argument("--release-url", help="支持下载的授权 HTTPS Release URL")
-    install_action = actions.add_parser("install", help="校验并离线安装 ZIP")
-    install_action.add_argument("--lock", type=Path, required=True)
-    install_action.add_argument("--bundle", type=Path, required=True)
-    actions.add_parser("download", help="按锁文件下载并校验系统库").add_argument("--lock", type=Path, required=True)
-    args = parser.parse_args(argv)
+    """运行系统库 CLI，并把解析或资源错误转换为终端退出码。"""
     try:
-        if args.action == "import":
-            print(install(SystemLibraries.from_system32(args.system32), args.cache))
-        elif args.action in ("download", "install"):
-            lock = ReleaseLock.read(args.lock)
-            bundle = _download(lock) if args.action == "download" else _read_limited(args.bundle, lock.bundle_size)
-            print(install(SystemLibraries.from_zip(bundle, lock), args.cache))
-        else:
-            active = _active_directory(args.cache)
-            if active is None:
-                raise AssetError("当前缓存尚未安装 Windows x64 系统库")
-            payload = _cached_payload(active)
-            if args.action == "pack":
-                print(_pack(payload, args.output, args.release_url))
-            elif args.action == "print-root":
-                print(active / "System32")
-            else:
-                print(f"{ASSET_ID} {payload.version}")
-                for name in sorted(payload.files):
-                    print(f"{name} {len(payload.files[name])} {_digest(payload.files[name])}")
-        return 0
+        return _cli.main(args=argv, prog_name="winemu-system-libs", standalone_mode=False) or 0
+    except click.ClickException as error:
+        error.show()
+        return error.exit_code
     except (AssetError, OSError, ValueError) as error:
-        print(f"系统库资源错误：{error}", file=sys.stderr)
+        click.echo(f"系统库资源错误：{error}", err=True)
         return 1
 
 

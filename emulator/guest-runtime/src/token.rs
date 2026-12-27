@@ -1,7 +1,7 @@
 //! 当前 guest 的只读访问令牌，以及 SID 相关的 Win32 投影。
 
 use std::fmt::Write as _;
-use winemu_windows::processes::{PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION};
+use winemu_kernel::processes::{PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION};
 use zerocopy::{
     Immutable, IntoBytes,
     byteorder::little_endian::{U32, U64},

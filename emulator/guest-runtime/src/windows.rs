@@ -1,24 +1,37 @@
 //! Win32 API 注册表及其与 guest ABI 的装配。
 
-use std::collections::BTreeMap;
-use winemu_windows::{
+pub(crate) mod apiset;
+mod builtin;
+pub(crate) mod com;
+mod firmware;
+mod network;
+mod shell;
+pub(crate) mod ui;
+
+use self::{
     firmware::FirmwareTable,
     network::AdapterInventory,
     shell::{Folder, combine_path, remove_file_spec},
-    system::{MemoryStatus, SystemInfo, SystemInfoArgs, TimeZoneInformation},
     ui::{DisplayDevice, KEYBOARD_LAYOUT, THREAD_DESKTOP},
+};
+pub(crate) use builtin::Builtin;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+use winemu_kernel::{
+    memory::MIN_USER_ADDRESS,
+    system::{MemoryStatus, SystemInfo, SystemInfoArgs, TimeZoneInformation},
 };
 use zerocopy::IntoBytes;
 
 use winemu_backend_unicorn::Prot;
+use winemu_kernel::{PROCESS_ID, Process, TEB_ADDRESS, THREAD_ID, ThreadArgs, registry::Value};
 use winemu_pe::{PAGE_SIZE, Symbol};
-use winemu_windows::{
-    Builtin, PROCESS_ID, Process, TEB_ADDRESS, THREAD_ID, ThreadArgs, registry::Value,
-};
 
 use crate::{
     Error, GuestEvent, GuestRuntime, Protection, RETURN_ADDRESS, RegistryValue, STACK_BASE,
-    STACK_SIZE, TRAP_BASE, TRAP_SIZE, abi,
+    STACK_SIZE, TEB_SIZE, TRAP_BASE, TRAP_SIZE, abi,
     loader::{find_dll, is_contract, module_name, read_pe},
     scheduler::{Scheduler, WAIT_TIMEOUT, Wait},
 };
@@ -55,6 +68,8 @@ pub(crate) struct ApiRegistry {
     libraries: BTreeMap<String, Library>,
     routes: BTreeMap<u64, ApiTarget>,
     contracts: BTreeMap<String, String>,
+    system_contracts: BTreeMap<String, apiset::Contract>,
+    pub(crate) native_system32: Option<PathBuf>,
 }
 
 impl ApiRegistry {
@@ -171,9 +186,9 @@ impl ApiRegistry {
     }
 
     /// 以配置顺序合并 API-set 系统路由。
-    pub(crate) fn set_contracts(&mut self, entries: BTreeMap<String, String>) {
+    pub(crate) fn set_contracts(&mut self, entries: BTreeMap<String, apiset::Contract>) {
         for (contract, host) in entries {
-            self.contracts.entry(contract).or_insert(host);
+            self.system_contracts.entry(contract).or_insert(host);
         }
     }
 
@@ -190,11 +205,51 @@ impl ApiRegistry {
 
     /// 查找合约的宿主 DLL。
     pub(crate) fn contract(&self, name: &str) -> Option<&str> {
-        self.contracts.get(name).map(String::as_str)
+        self.contract_for(name, None)
+    }
+
+    /// 静态导入按 API-set 的导入方规则选取宿主。
+    pub(crate) fn contract_for(&self, name: &str, importer: Option<&str>) -> Option<&str> {
+        self.contracts.get(name).map(String::as_str).or_else(|| {
+            let key = apiset::contract_key(name)?;
+            self.system_contracts.get(key)?.host(importer)
+        })
+    }
+
+    /// 启用原生堆时，相关系统导入必须沿实际 PE 出口，不走内置或脚本跳板。
+    pub(crate) fn native_heap_export(&self, library: &str, symbol: &Symbol) -> bool {
+        let Symbol::Name(name) = symbol else {
+            return false;
+        };
+        self.native_system32.is_some()
+            && (((matches!(library, "kernel32.dll" | "kernelbase.dll" | "ntdll.dll")
+                || is_contract(library))
+                && matches!(
+                    name.as_str(),
+                    "GetProcessHeap"
+                        | "HeapAlloc"
+                        | "HeapFree"
+                        | "RtlAllocateHeap"
+                        | "RtlFreeHeap"
+                        | "RtlCreateHeap"
+                ))
+                || ((matches!(library, "ucrtbase.dll" | "msvcrt.dll")
+                    || library.starts_with("api-ms-win-crt-"))
+                    && matches!(name.as_str(), "malloc" | "calloc" | "free")))
+    }
+
+    /// 这一组底层系统库始终来自配置的同一份 System32。
+    pub(crate) fn native_directory(&self, library: &str) -> Option<&Path> {
+        self.native_system32
+            .as_deref()
+            .filter(|_| matches!(library, "kernel32.dll" | "kernelbase.dll" | "ntdll.dll"))
     }
 
     /// 查找 DLL 的脚本或内置实现的跳板地址。
     pub(crate) fn address(&self, library: &str, symbol: &Symbol) -> Option<u64> {
+        if self.native_heap_export(library, symbol) {
+            return None;
+        }
         self.libraries.get(library)?.symbols.get(symbol).copied()
     }
 
@@ -416,7 +471,7 @@ impl GuestRuntime {
             Builtin::SystemInfo => {
                 let info = SystemInfo::x64(&SystemInfoArgs {
                     page_size: 4096,
-                    minimum_address: crate::loader::MIN_IMAGE_ADDRESS,
+                    minimum_address: MIN_USER_ADDRESS,
                     maximum_address: 0x0000_7fff_ffff_ffff,
                     allocation_granularity: 0x1_0000,
                 });
@@ -613,10 +668,10 @@ impl GuestRuntime {
             return Ok(0);
         }
         let index = u64::from(id - THREAD_ID);
-        let teb = TEB_ADDRESS + index * PAGE_SIZE;
+        let teb = TEB_ADDRESS + index * TEB_SIZE;
         let stack_base = STACK_BASE + index * STACK_SIZE * 2;
         let stack_top = stack_base + STACK_SIZE;
-        self.cpu.map(teb, PAGE_SIZE, Prot::READ | Prot::WRITE)?;
+        self.cpu.map(teb, TEB_SIZE, Prot::READ | Prot::WRITE)?;
         self.cpu
             .map(stack_base, STACK_SIZE, Prot::READ | Prot::WRITE)?;
         Process::install_thread(
@@ -1343,10 +1398,11 @@ impl GuestRuntime {
             Builtin::VirtualAlloc => {
                 let protection = Protection::try_from(dword(self.win_arg(3)?))?;
                 match (flags, address) {
-                    (0x2000, _) => self.memory.reserve(&mut self.cpu, address, size, None),
+                    (0x2000, _) => Ok(self.memory.reserve(&mut self.cpu, address, size, None)?),
                     (0x3000, _) | (0x1000, 0) => {
-                        self.memory
-                            .reserve(&mut self.cpu, address, size, Some(protection))
+                        Ok(self
+                            .memory
+                            .reserve(&mut self.cpu, address, size, Some(protection))?)
                     }
                     (0x1000, _) => {
                         self.memory

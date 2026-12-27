@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use winemu_backend_unicorn::{CpuState, Machine};
-use winemu_windows::{TEB_ADDRESS, THREAD_ID};
+use winemu_kernel::{TEB_ADDRESS, THREAD_ID};
 
 use crate::{Error, STACK_TOP, abi};
 

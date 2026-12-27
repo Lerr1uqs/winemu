@@ -355,6 +355,15 @@ class Emulator:
         """在装载调用方前，从所给 ntdll 路径配置原生指针编解码。"""
         install_native_pointer_codec(self, ntdll)
 
+    def enable_native_heap(self, system32: PathArg) -> str:
+        """在装载应用前启用真实堆，并返回用于报告的系统库清单摘要。"""
+        from .system_libraries import SystemLibraries
+
+        directory = Path(system32)
+        payload = SystemLibraries.from_system32(directory, native_heap=True)
+        self._native.enable_native_heap(directory)
+        return payload.version
+
     def enable_deterministic_guids(self, namespace: UUID) -> None:
         """在当前 guest 中启用依命名空间重放的 COM GUID 序列。"""
         if self._guids is not None:

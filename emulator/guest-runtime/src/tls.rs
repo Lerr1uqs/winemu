@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use winemu_kernel::Process;
 use winemu_pe::Tls;
-use winemu_windows::Process;
 
 use crate::{Error, GuestRuntime, Module, Protection};
 

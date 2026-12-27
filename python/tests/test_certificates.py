@@ -98,11 +98,14 @@ def test_winverifytrust_uses_guest_roots_and_detects_tamper(tmp_path: Path) -> N
     import os
     from uuid import UUID
 
-    verifier = os.environ.get("WINEMU_TRUST_VERIFIER") or which("osslsigncode")
-    openssl, clang, linker = (which(name) for name in ("openssl", "clang", "lld-link"))
+    verifier = which(os.environ.get("WINEMU_TRUST_VERIFIER") or "osslsigncode")
+    openssl = which("openssl")
+    clang = which(os.environ.get("WINEMU_CLANG", "clang"))
+    linker = which(os.environ.get("WINEMU_LLD_LINK", "lld-link"))
     if not verifier or not openssl or not clang or not linker:
         pytest.skip("需要 osslsigncode、OpenSSL 和 PE fixture 工具")
-    verifier = str(Path(verifier).resolve())
+    # 工具用绝对路径启动，因为签名流程的工作目录是临时目录。
+    verifier, openssl, clang, linker = (str(Path(tool).absolute()) for tool in (verifier, openssl, clang, linker))
 
     def run(*args: str) -> bytes:
         """[TEST] 生成独立可验证的 PE、CA 及 Authenticode 签名。"""

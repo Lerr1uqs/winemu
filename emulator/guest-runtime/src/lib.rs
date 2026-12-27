@@ -4,7 +4,7 @@ mod abi;
 mod command;
 mod init_once;
 mod loader;
-mod memory;
+mod native_heap;
 mod process_info;
 mod scheduler;
 mod tls;
@@ -19,18 +19,21 @@ use std::{
 
 use thiserror::Error;
 use winemu_backend_unicorn::{CpuState, Machine, Prot, Stop};
-use winemu_pe::{Image, PAGE_SIZE, page_align};
-use winemu_windows::{
-    PEB_ADDRESS, Process, ProcessMemory, TEB_ADDRESS, THREAD_ID, ThreadArgs, registry,
+use winemu_kernel::{
+    PEB_ADDRESS, Process, ProcessMemory, TEB_ADDRESS, THREAD_ID, ThreadArgs,
+    memory::Memory,
+    registry,
+    syscall::{Dispatch, SyscallTable},
 };
+use winemu_pe::{Image, PAGE_SIZE};
 
 pub use command::{CommandOutput, CommandRequest};
 pub use loader::Module;
-pub use memory::Protection;
 pub use winemu_backend_unicorn::{Instruction, Register};
+pub use winemu_kernel::memory::Protection;
+pub use winemu_kernel::processes::VirtualProcess;
+pub use winemu_kernel::registry::Value as RegistryValue;
 pub use winemu_pe::Symbol;
-pub use winemu_windows::processes::VirtualProcess;
-pub use winemu_windows::registry::Value as RegistryValue;
 
 use scheduler::{QUANTUM, Scheduler};
 use windows::{ApiRegistry, Effect, Route};
@@ -45,8 +48,7 @@ const NESTED_RETURN: u64 = TRAP_BASE + 3;
 const STACK_BASE: u64 = 0x7100_0000_0000;
 const STACK_SIZE: u64 = 0x10_0000;
 const STACK_TOP: u64 = STACK_BASE + STACK_SIZE;
-const SCRATCH_BASE: u64 = 0x7200_0000_0000;
-const SCRATCH_END: u64 = SCRATCH_BASE + 0x4000_0000;
+const TEB_SIZE: u64 = PAGE_SIZE * 2;
 const EVENT_LIMIT: usize = 65_536;
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -96,10 +98,32 @@ pub enum Error {
     Deadlock,
     #[error("当前 Windows API 模型不支持直接系统调用，RIP={0:#x}")]
     Syscall(u64),
+    #[error("原生 Windows 堆路径遇到未支持的系统服务 {number:#x}，RIP={pc:#x}，资产 {system32}")]
+    NativeSyscall {
+        pc: u64,
+        number: u32,
+        system32: PathBuf,
+    },
+    #[error("原生堆引导 {routine} 返回失败状态 {status:#x}")]
+    NativeHeapInit { routine: &'static str, status: u64 },
     #[error("未建模 guest 中断 {vector:#x}，RIP={pc:#x}")]
     Interrupt { vector: u32, pc: u64 },
     #[error("找不到 Windows API 跳板 {0:#x}")]
     UnknownTrap(u64),
+}
+
+impl From<winemu_kernel::Error> for Error {
+    /// 保持对脚本暴露的错误类型和诊断文本。
+    fn from(error: winemu_kernel::Error) -> Self {
+        match error {
+            winemu_kernel::Error::Backend(error) => Self::Backend(error),
+            winemu_kernel::Error::MemoryRequest => Self::MemoryRequest,
+            winemu_kernel::Error::SyscallArgument => Self::Input("API 参数索引超出范围"),
+            winemu_kernel::Error::UnsupportedSyscallEntry => {
+                Self::Input("选定 ntdll.dll 使用未支持的 x64 系统调用入口")
+            }
+        }
+    }
 }
 
 /// 执行驱动器交给脚本处理的停点。
@@ -133,6 +157,11 @@ pub enum GuestEvent {
     ProviderStatus {
         name: String,
         value: u64,
+    },
+    Syscall {
+        address: u64,
+        service: &'static str,
+        status: u32,
     },
     Breakpoint(u64),
     Interceptor {
@@ -211,7 +240,8 @@ pub struct GuestRuntime {
     modules: loader::Modules,
     apis: ApiRegistry,
     phase: Phase,
-    memory: memory::Memory,
+    memory: Memory,
+    syscalls: Option<SyscallTable>,
     scheduler: Scheduler,
     dirs: Vec<PathBuf>,
     pending_attach: Vec<Module>,
@@ -227,10 +257,10 @@ pub struct GuestRuntime {
     events_dropped: u64,
     output_bytes: usize,
     registry: registry::Registry,
-    apartments: winemu_windows::com::Apartments,
-    files: winemu_windows::files::Files,
-    processes: winemu_windows::processes::Processes,
-    desktop: winemu_windows::ui::DesktopSession,
+    apartments: windows::com::Apartments,
+    files: winemu_kernel::files::Files,
+    processes: winemu_kernel::processes::Processes,
+    desktop: windows::ui::DesktopSession,
     local_allocations: BTreeSet<u64>,
     once_owners: BTreeMap<u64, u32>,
     pending_command: Option<command::PendingCommand>,
@@ -249,14 +279,15 @@ impl GuestRuntime {
         )?;
         cpu.map(TRAP_BASE, TRAP_SIZE, Prot::READ | Prot::EXEC)?;
         cpu.write(TRAP_BASE, &[0xcc; 4096])?;
-        cpu.map(PEB_ADDRESS, PAGE_SIZE * 2, Prot::READ | Prot::WRITE)?;
+        cpu.map(PEB_ADDRESS, PAGE_SIZE + TEB_SIZE, Prot::READ | Prot::WRITE)?;
         cpu.map(STACK_BASE, STACK_SIZE, Prot::READ | Prot::WRITE)?;
         let mut runtime = Self {
             cpu,
             modules: loader::Modules::default(),
             apis: ApiRegistry::new()?,
             phase: Phase::Idle,
-            memory: memory::Memory::default(),
+            memory: Memory::default(),
+            syscalls: None,
             scheduler: Scheduler::new(),
             dirs: Vec::new(),
             pending_attach: Vec::new(),
@@ -272,10 +303,10 @@ impl GuestRuntime {
             events_dropped: 0,
             output_bytes: 0,
             registry: registry::Registry::default(),
-            apartments: winemu_windows::com::Apartments::default(),
-            files: winemu_windows::files::Files::default(),
-            processes: winemu_windows::processes::Processes::default(),
-            desktop: winemu_windows::ui::DesktopSession::default(),
+            apartments: windows::com::Apartments::default(),
+            files: winemu_kernel::files::Files::default(),
+            processes: winemu_kernel::processes::Processes::default(),
+            desktop: windows::ui::DesktopSession::default(),
             local_allocations: BTreeSet::new(),
             once_owners: BTreeMap::new(),
             pending_command: None,
@@ -311,7 +342,7 @@ impl GuestRuntime {
             let bytes = loader::read_pe(&schema)?;
             let section =
                 winemu_pe::api_set_section(&bytes)?.ok_or(Error::Input("缺少 .apiset 节"))?;
-            let mappings = winemu_windows::apiset::parse(section)
+            let mappings = windows::apiset::parse(section)
                 .ok_or(Error::Input("无效或不支持的 API-set schema"))?;
             self.apis.set_contracts(mappings);
         }
@@ -368,6 +399,10 @@ impl GuestRuntime {
         if let Some(parent) = path.as_deref().and_then(Path::parent) {
             dirs.insert(0, parent.to_owned());
         }
+        let native = self
+            .apis
+            .native_directory(&loader::module_name(name))
+            .is_some();
         let (module, mut pending) = self.modules.load(
             &mut self.cpu,
             &self.apis,
@@ -375,13 +410,19 @@ impl GuestRuntime {
             loader::LoadImage {
                 name,
                 path,
-                image: Image::parse(bytes)?,
+                image: if native {
+                    Image::parse_system_library(bytes)?
+                } else {
+                    Image::parse(bytes)?
+                },
                 base,
             },
         )?;
         for dependency in pending.iter().filter(|dll| dll.base != module.base) {
             self.record(GuestEvent::ModuleLoaded(dependency.clone()));
         }
+        // 受支持的底层系统库在原生堆装配中按需引导，不参与普通应用 DLL 的初始化。
+        pending.retain(|dll| self.apis.native_directory(&dll.name).is_none());
         if !module.is_dll && self.modules.tls(&module.name).is_some() {
             pending.push(module.clone());
         }
@@ -415,6 +456,12 @@ impl GuestRuntime {
     /// 注册由脚本驱动的 Win32 API hook。
     pub fn register_api(&mut self, library: &str, symbol: Symbol, id: u64) -> Result<(), Error> {
         self.require_idle()?;
+        if self
+            .apis
+            .native_heap_export(&loader::module_name(library), &symbol)
+        {
+            return Err(Error::Input("原生堆导出不能绑定脚本替代实现"));
+        }
         self.apis.register(library, symbol, Route::Script(id))
     }
 
@@ -501,8 +548,9 @@ impl GuestRuntime {
 
     /// 映射确定性的 guest 用户缓冲区。
     pub fn allocate(&mut self, size: u64, protection: Protection) -> Result<u64, Error> {
-        self.memory
-            .reserve(&mut self.cpu, 0, size, Some(protection))
+        Ok(self
+            .memory
+            .reserve(&mut self.cpu, 0, size, Some(protection))?)
     }
 
     /// 更新已分配缓冲区或映像范围的 guest 页权限，返回首个页的旧权限。
@@ -512,25 +560,18 @@ impl GuestRuntime {
         size: u64,
         protection: Protection,
     ) -> Result<Protection, Error> {
-        let end = address
-            .checked_add(size)
-            .filter(|end| size != 0 && *end <= TRAP_BASE);
-        if let Some(end) = end {
-            let start = address & !(PAGE_SIZE - 1);
-            let end = page_align(end);
-            if self.modules.contains_range(start, end) {
-                let old = self.cpu.protection_at(start)?.ok_or(Error::MemoryRequest)?;
-                self.cpu.protect(start, end - start, protection.into())?;
-                return Ok(old.into());
-            }
-        }
-        self.memory
-            .protect(&mut self.cpu, address, size, protection, false)
+        Ok(self.memory.protect_region(
+            &mut self.cpu,
+            address,
+            size,
+            protection,
+            &|start, end| self.modules.contains_range(start, end),
+        )?)
     }
 
     /// 释放由 allocate 或 `VirtualAlloc` 创建的完整分配。
     pub fn release(&mut self, address: u64) -> Result<(), Error> {
-        self.memory.release(&mut self.cpu, address)
+        Ok(self.memory.release(&mut self.cpu, address)?)
     }
 
     /// 从 guest 地址复制字节。
@@ -666,6 +707,34 @@ impl GuestRuntime {
         result
     }
 
+    /// 交给 guest 内核处理系统调用，并记录当前 runtime 的资产与事件。
+    fn dispatch_syscall(&mut self, address: u64) -> Result<(), Error> {
+        let (Some(table), Some(system32)) = (&self.syscalls, &self.apis.native_system32) else {
+            return Err(Error::Syscall(address));
+        };
+        match table.dispatch(
+            address,
+            &mut self.cpu,
+            &mut self.memory,
+            &mut self.registry,
+            &|start, end| self.modules.contains_range(start, end),
+        )? {
+            Dispatch::Completed { service, status } => self.record(GuestEvent::Syscall {
+                address,
+                service,
+                status,
+            }),
+            Dispatch::Unsupported { number } => {
+                return Err(Error::NativeSyscall {
+                    pc: address,
+                    number,
+                    system32: system32.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// 派发机器停点，共享一次根调用的指令预算。
     fn drive(&mut self) -> Result<Event, Error> {
         loop {
@@ -739,7 +808,7 @@ impl GuestRuntime {
                     self.suspend(None)?;
                 }
                 Stop::Budget(address) => return Err(Error::Budget(address)),
-                Stop::Syscall(address) => return Err(Error::Syscall(address)),
+                Stop::Syscall(address) => self.dispatch_syscall(address)?,
                 Stop::Interrupt { vector: 0x29, pc } => {
                     // MSVC 的 fast-fail 通过 RCX 传递原因并立即终止当前 guest 进程。
                     let reason = windows::dword(self.cpu.reg(Register::RCX)?);
@@ -998,7 +1067,7 @@ impl GuestRuntime {
         self.scheduler.finish(&mut self.cpu, code)?;
         self.apartments.thread_exited(from);
         self.release_thread_tls(from)?;
-        self.cpu.unmap(teb, PAGE_SIZE)?;
+        self.cpu.unmap(teb, TEB_SIZE)?;
         self.cpu.unmap(stack_top - STACK_SIZE, STACK_SIZE)?;
         self.record_switch(from);
         Ok(())

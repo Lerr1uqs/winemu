@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from winemu.system_libraries import AssetError, configured_system32, main
+from winemu.system_libraries import AssetError, SystemLibraries, configured_system32, main
 
 
 def _dll(machine: int = 0x8664) -> bytes:
@@ -76,7 +76,6 @@ def test_reject_wrong_machine_and_unexpected_zip_member(tmp_path: Path) -> None:
     cache = tmp_path / "cache"
     assert main(["--cache", str(cache), "import", "--system32", str(source)]) == 1
     assert not cache.exists()
-
     output = tmp_path / "input.zip"
     with ZipFile(output, "w") as archive:
         archive.writestr("manifest.json", b"{}")
@@ -90,3 +89,18 @@ def test_reject_wrong_machine_and_unexpected_zip_member(tmp_path: Path) -> None:
     }), encoding="utf-8")
     assert main(["--cache", str(cache), "install", "--lock", str(lock), "--bundle", str(output)]) == 1
     assert not cache.exists()
+
+
+def test_native_heap_asset_requires_the_complete_set(tmp_path: Path) -> None:
+    """[TEST] 原生堆资源要求四份 DLL，默认导入仍选择指针编解码资产。"""
+    (tmp_path / "ntdll.dll").write_bytes(_dll())
+    with pytest.raises(AssetError, match="原生堆缺少系统库"):
+        SystemLibraries.from_system32(tmp_path, native_heap=True)
+
+    for name in ("kernel32.dll", "KernelBase.dll", "apisetschema.dll"):
+        (tmp_path / name).write_bytes(_dll())
+    regular = SystemLibraries.from_system32(tmp_path)
+    native = SystemLibraries.from_system32(tmp_path, native_heap=True)
+    assert set(regular.files) == {"ntdll.dll", "apisetschema.dll"}
+    assert set(native.files) == {"ntdll.dll", "apisetschema.dll", "kernel32.dll", "kernelbase.dll"}
+    assert native.version != regular.version

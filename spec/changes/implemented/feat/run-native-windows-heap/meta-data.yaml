@@ -1,0 +1,10 @@
+id: run-native-windows-heap
+title: 执行真实 Windows 用户态堆
+kind: feat
+priority: P2
+createdAt: '2026-12-27T15:53:08+08:00'
+updatedAt: '2026-12-27T16:27:11+08:00'
+affects:
+- type: capability
+  id: native-windows-heap
+  change: create

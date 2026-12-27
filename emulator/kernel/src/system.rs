@@ -49,6 +49,47 @@ impl SystemInfo {
     }
 }
 
+/// `NtQuerySystemInformation` 的 x64 `SystemBasicInformation` 布局。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+pub struct BasicSystemInformation {
+    reserved: U32,
+    timer_resolution: U32,
+    page_size: U32,
+    physical_pages: U32,
+    first_page: U32,
+    last_page: U32,
+    allocation_granularity: U32,
+    alignment: U32,
+    minimum_address: U64,
+    maximum_address: U64,
+    processor_mask: U64,
+    processor_count: u8,
+    tail: [u8; 7],
+}
+
+impl BasicSystemInformation {
+    /// 根据 guest 地址布局和可分配池构造系统查询结果。
+    #[must_use]
+    pub fn x64(args: &SystemInfoArgs, physical_pages: u32) -> Self {
+        Self {
+            reserved: U32::ZERO,
+            timer_resolution: 10_000.into(),
+            page_size: args.page_size.into(),
+            physical_pages: physical_pages.into(),
+            first_page: 1.into(),
+            last_page: physical_pages.into(),
+            allocation_granularity: args.allocation_granularity.into(),
+            alignment: U32::ZERO,
+            minimum_address: args.minimum_address.into(),
+            maximum_address: args.maximum_address.into(),
+            processor_mask: 1.into(),
+            processor_count: 1,
+            tail: [0; 7],
+        }
+    }
+}
+
 /// Windows x64 MEMORYSTATUSEX 的布局，数值来自虚拟分配账本。
 #[derive(Immutable, IntoBytes)]
 #[repr(C)]
@@ -66,6 +107,7 @@ pub struct MemoryStatus {
 
 pub struct MemoryStatusArgs {
     pub capacity: u64,
+    pub virtual_capacity: u64,
     pub reserved: u64,
     pub committed: u64,
 }
@@ -87,8 +129,8 @@ impl MemoryStatus {
             available_physical: physical.into(),
             total_page_file: args.capacity.into(),
             available_page_file: physical.into(),
-            total_virtual: args.capacity.into(),
-            available_virtual: (args.capacity - args.reserved).into(),
+            total_virtual: args.virtual_capacity.into(),
+            available_virtual: (args.virtual_capacity - args.reserved).into(),
             available_extended_virtual: U64::ZERO,
         }
     }

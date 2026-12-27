@@ -468,8 +468,8 @@ version = "0.1.0"
 dependencies = [
  "thiserror",
  "winemu-backend-unicorn",
+ "winemu-kernel",
  "winemu-pe",
- "winemu-windows",
  "zerocopy",
 ]
 
@@ -481,18 +481,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "winemu-kernel"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "winemu-backend-unicorn",
+ "winemu-pe",
+ "zerocopy",
+]
+
+[[package]]
 name = "winemu-pe"
 version = "0.1.0"
 dependencies = [
  "object",
  "thiserror",
-]
-
-[[package]]
-name = "winemu-windows"
-version = "0.1.0"
-dependencies = [
- "zerocopy",
 ]
 
 [[package]]

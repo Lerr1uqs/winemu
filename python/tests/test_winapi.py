@@ -9,6 +9,7 @@ from struct import pack, unpack
 import pytest
 
 from winemu import CallContext, Emulator, Hive, ProcessExited, Protection, VirtualProcess, WinEmuError
+from winemu._native_heap import heap_evidence
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -290,6 +291,45 @@ def test_executes_provided_system_dll(pe_images: Path) -> None:
         assert emu.run(exe) == 6
     assert len(trace.instructions) == 1
     assert trace.dropped > 0
+
+
+def test_native_windows_heap_uses_real_code_and_syscalls(pe_images: Path) -> None:
+    """[TEST] 验证真实 PE 的堆调用、页分配和未支持服务诊断。"""
+    path = os.environ.get("WINEMU_SYSTEM32")
+    if path is None:
+        pytest.skip("需要支持原生堆的 Windows x64 System32")
+    directory = Path(path)
+    names = {item.name.lower() for item in directory.iterdir()}
+    if not {"ntdll.dll", "kernel32.dll", "kernelbase.dll", "apisetschema.dll"} <= names:
+        pytest.skip("需要完整的原生堆系统库资产")
+
+    emu = Emulator()
+    try:
+        asset = emu.enable_native_heap(directory)
+    except ValueError as error:
+        if "CodeView 身份没有对应" in str(error):
+            pytest.skip(str(error))
+        raise
+    bootstrap, dropped = emu.take_events()
+    assert dropped == 0
+    assert any(event.name == "NtFreeVirtualMemory" and event.value == 0 for event in bootstrap)
+    exe = emu.load(pe_images / "native_heap.exe")
+    with emu.trace(limit=200_000) as trace:
+        assert emu.run(exe) == 0
+    events, dropped = emu.take_events()
+    assert dropped == 0 and trace.dropped == 0
+    evidence = heap_evidence(emu, trace.instructions, events, asset)
+    assert evidence["native_heap_executed"]
+    assert evidence["bindings"]["kernel32.dll!GetProcessHeap"]["executed"]
+    assert all(evidence["bindings"][f"kernel32.dll!{name}"]["module"] for name in ("HeapAlloc", "HeapFree"))
+    ntdll = next(module for module in emu.modules if module.name == "ntdll.dll")
+    assert any(
+        service["service"] == "NtAllocateVirtualMemory" and service["status"] == 0
+        and ntdll.base <= service["address"] < ntdll.base + ntdll.size
+        for service in evidence["syscalls"]
+    )
+    with pytest.raises(WinEmuError, match=r"未支持的系统服务 .*RIP="):
+        emu.call(emu.resolve(ntdll, "NtYieldExecution"))
 
 
 def test_init_once_parks_worker_and_retries_failed_owner(pe_images: Path) -> None:

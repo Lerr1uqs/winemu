@@ -1,24 +1,37 @@
 """构建 PE 验收样本并运行 WinEmu 的 Rust 和 Python 测试。"""
 
-import argparse
 import os
 from pathlib import Path
+from shutil import which
 import subprocess
+
+import click
 
 from winemu.system_libraries import configured_system32
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def main() -> None:
+@click.command(help=__doc__)
+@click.option("--system32", type=click.Path(path_type=Path, file_okay=False), help="可选的 Windows x64 System32 路径")
+@click.option("--keep-logs", is_flag=True, help="把测试日志保存到 build/logs")
+def main(system32: Path | None, keep_logs: bool) -> None:
     """按依赖顺序构建 Python 扩展、运行 Rust 测试并验证 Python 入口。"""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--system32", type=Path, help="可选的真实 Windows x64 System32 路径")
-    parser.add_argument("--keep-logs", action="store_true")
-    args = parser.parse_args()
     env = dict(os.environ)
     env.pop("VIRTUAL_ENV", None)
-    system32 = configured_system32(args.system32)
+
+    # 全量验收需要覆盖 PE 签名和验签，提前指出缺少的宿主工具。
+    signing_tools = (
+        "openssl",
+        env.get("WINEMU_TRUST_VERIFIER") or "osslsigncode",
+        env.get("WINEMU_CLANG", "clang"),
+        env.get("WINEMU_LLD_LINK", "lld-link"),
+    )
+    missing = [tool for tool in signing_tools if which(tool) is None]
+    if missing:
+        raise click.ClickException(f"缺少 Authenticode 测试所需的宿主工具：{'、'.join(missing)}。见 README 的安装和验收章节。")
+
+    system32 = configured_system32(system32)
     if system32 is not None:
         env["WINEMU_SYSTEM32"] = str(system32.resolve())
 
@@ -29,7 +42,7 @@ def main() -> None:
     )
     for name, command in commands:
         print("$", subprocess.list2cmdline(command), flush=True)
-        if args.keep_logs:
+        if keep_logs:
             result = subprocess.run(
                 command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 encoding="utf-8", errors="replace", check=False,

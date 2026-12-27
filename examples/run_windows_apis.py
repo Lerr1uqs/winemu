@@ -1,18 +1,42 @@
 """演示 WinEmu 的虚拟进程、文件句柄、PE 签名解析和信任验证。"""
 
-import argparse
 from collections.abc import Iterator
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from struct import Struct, pack, pack_into
 from uuid import UUID
 
-from winemu import Emulator, VirtualProcess, WinEmuError
+import click
 
-DEFAULT_PE = Path(__file__).resolve().parents[1] / "assets" / "TestcaseCtfTuringSDK.dll"
+from winemu import Emulator, VirtualProcess, WinEmuError
+from winemu._cli import echo_api, write_json_report
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PE = ROOT / "assets" / "TestcaseCtfTuringSDK.dll"
+DEFAULT_REPORT = ROOT / "build" / "reports" / "windows-apis.json"
+WORKER_PID = 6000
 DWORD = Struct("<I")
 POINTER = Struct("<Q")
 WINTRUST_FILE_INFO = Struct("<I4xQQQ")
 WINTRUST_ACTION_GENERIC_VERIFY_V2 = UUID("00aac56b-cd44-11d0-8cc2-00c04fc295ee")
+
+
+@dataclass(frozen=True)
+class ProcessEntry:
+    """从 PROCESSENTRY32W 读到的进程信息。"""
+
+    pid: int
+    parent_pid: int
+    thread_count: int
+    image: str
+
+
+@dataclass(frozen=True)
+class ThreadEntry:
+    """从 THREADENTRY32 读到的线程归属。"""
+
+    tid: int
+    owner_pid: int
 
 
 def require_success(emu: Emulator, result: int, api: str) -> None:
@@ -38,31 +62,34 @@ def snapshot_entries(
         raise WinEmuError(f"枚举快照失败，GetLastError={error:#010x}")
 
 
-def show_processes(emu: Emulator, scratch: int) -> None:
-    """配置两个虚拟进程并用真实 Windows 查询调用交叉读取它们。"""
+def query_processes(
+    emu: Emulator, scratch: int,
+) -> tuple[list[ProcessEntry], list[ThreadEntry], list[int], str]:
+    """配置两个虚拟进程并用 Win32 接口交叉读取它们。"""
     kernel = "kernel32.dll"
     guest_pid = emu.call(emu.resolve(kernel, "GetCurrentProcessId"))
     emu.configure_processes([
-        VirtualProcess(6000, r"C:\demo\worker.exe", parent_pid=guest_pid, thread_ids=(6100, 6101)),
-        VirtualProcess(6001, r"C:\demo\helper.exe", parent_pid=6000, thread_ids=(6102,)),
+        VirtualProcess(WORKER_PID, r"C:\demo\worker.exe", parent_pid=guest_pid, thread_ids=(6100, 6101)),
+        VirtualProcess(6001, r"C:\demo\helper.exe", parent_pid=WORKER_PID, thread_ids=(6102,)),
     ])
 
     snapshot_api = emu.resolve(kernel, "CreateToolhelp32Snapshot")
     close = emu.resolve(kernel, "CloseHandle")
     snapshot = emu.call(snapshot_api, 0x06, 0)  # TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD
     require_success(emu, int(snapshot != 0xFFFFFFFFFFFFFFFF), "CreateToolhelp32Snapshot")
+    processes = []
+    thread_entries = []
     try:
-        print("\n进程快照")
         for row in snapshot_entries(emu, snapshot, scratch, 568, "Process32FirstW", "Process32NextW"):
             (pid,) = DWORD.unpack_from(row, 8)
             (threads,) = DWORD.unpack_from(row, 28)
             (parent,) = DWORD.unpack_from(row, 32)
             image = row[44:564].decode("utf-16-le", errors="replace").split("\0", 1)[0]
-            print(f"  PID {pid}, PPID {parent}, {threads} 个线程, {image}")
+            processes.append(ProcessEntry(pid, parent, threads, image))
         for row in snapshot_entries(emu, snapshot, scratch, 28, "Thread32First", "Thread32Next"):
             (tid,) = DWORD.unpack_from(row, 8)
             (owner,) = DWORD.unpack_from(row, 12)
-            print(f"  TID {tid} -> PID {owner}")
+            thread_entries.append(ThreadEntry(tid, owner))
     finally:
         require_success(emu, emu.call(close, snapshot), "CloseHandle")
 
@@ -71,23 +98,22 @@ def show_processes(emu: Emulator, scratch: int) -> None:
     require_success(emu, emu.call(enum_processes, scratch, 256, length), "EnumProcesses")
     (size,) = DWORD.unpack(emu.read(length, DWORD.size))
     pids = [pid for (pid,) in DWORD.iter_unpack(emu.read(scratch, size))]
-    print(f"psapi.dll!EnumProcesses -> {pids}")
 
     open_process = emu.resolve(kernel, "OpenProcess")
     query_image = emu.resolve(kernel, "QueryFullProcessImageNameW")
-    handle = emu.call(open_process, 0x1000, 0, 6000)  # PROCESS_QUERY_LIMITED_INFORMATION
+    handle = emu.call(open_process, 0x1000, 0, WORKER_PID)  # PROCESS_QUERY_LIMITED_INFORMATION
     require_success(emu, handle, "OpenProcess")
     try:
         emu.write(length, DWORD.pack(256))
         require_success(emu, emu.call(query_image, handle, 0, scratch, length), "QueryFullProcessImageNameW")
         (chars,) = DWORD.unpack(emu.read(length, DWORD.size))
         path = emu.read(scratch, chars * 2).decode("utf-16-le")
-        print(f"kernel32.dll!QueryFullProcessImageNameW -> {path}")
     finally:
         require_success(emu, emu.call(close, handle), "CloseHandle")
+    return processes, thread_entries, pids, path
 
 
-def show_file(emu: Emulator, scratch: int) -> None:
+def query_file(emu: Emulator, scratch: int) -> tuple[int, int, str, int]:
     """用 Kernel32 打开文件，用 KernelBase 读取同一个 guest 句柄。"""
     path = r"C:\demo\readme.txt"
     emu.mount_file(path, b"hello from WinEmu")
@@ -99,19 +125,17 @@ def show_file(emu: Emulator, scratch: int) -> None:
     close = emu.resolve("kernel32.dll", "CloseHandle")
     handle = emu.call(create, scratch, 0x80000000, 1, 0, 3, 0, 0)  # GENERIC_READ, OPEN_EXISTING
     require_success(emu, int(handle != 0xFFFFFFFFFFFFFFFF), "CreateFileW")
-    print(f"kernel32.dll!CreateFileW -> handle={handle:#x}")
     try:
         require_success(emu, emu.call(read, handle, output, 128, count, 0), "ReadFile")
         (size,) = DWORD.unpack(emu.read(count, DWORD.size))
         content = emu.read(output, size).decode("utf-8")
-        print(f"kernelbase.dll!ReadFile -> {size} bytes, {content}")
     finally:
         closed = emu.call(close, handle)
         require_success(emu, closed, "CloseHandle")
-        print(f"kernel32.dll!CloseHandle -> {closed}")
+    return handle, size, content, closed
 
 
-def show_signature(emu: Emulator, pe: Path, scratch: int) -> None:
+def query_signature(emu: Emulator, pe: Path, scratch: int) -> tuple[int, int, int, int, int]:
     """查询样本实际签名，先获取大小再读回签名者信息。"""
     path = r"C:\demo\signed.exe"
     emu.mount_file(path, pe.read_bytes())
@@ -125,7 +149,6 @@ def show_signature(emu: Emulator, pe: Path, scratch: int) -> None:
     result = emu.call(query, 1, scratch, 1 << 10, 2, 0, 0, 0, 0, 0, message_slot, 0)
     require_success(emu, result, "CryptQueryObject")
     (message,) = POINTER.unpack(emu.read(message_slot, POINTER.size))
-    print(f"crypt32.dll!CryptQueryObject -> {result}")
     try:
         # CMSG_SIGNER_INFO_PARAM 为 6。第一次探测缓冲区，第二次取数据。
         require_success(emu, emu.call(get_param, message, 6, 0, 0, size_slot), "CryptMsgGetParam")
@@ -137,7 +160,6 @@ def show_signature(emu: Emulator, pe: Path, scratch: int) -> None:
             )
             data = emu.read(signer_info, DWORD.unpack(emu.read(size_slot, DWORD.size))[0])
             (version,) = DWORD.unpack_from(data)
-            print(f"crypt32.dll!CryptMsgGetParam -> {len(data)} bytes, signer version={version}")
         finally:
             emu.free(signer_info)
     finally:
@@ -155,34 +177,69 @@ def show_signature(emu: Emulator, pe: Path, scratch: int) -> None:
     pack_into("<I", options, 72, 0x1010)  # CACHE_ONLY_URL_RETRIEVAL, REVOCATION_CHECK_NONE
     emu.write(trust_data, bytes(options))
     status = emu.call(verify, 0xFFFFFFFFFFFFFFFF, action, trust_data)
-    detail = "（CERT_E_UNTRUSTEDROOT，guest ROOT 为空）" if status == 0x800B0109 else ""
-    print(f"wintrust.dll!WinVerifyTrust(VERIFY) -> {status:#010x}{detail}")
 
     emu.write(trust_data + 48, pack("<I", 2))  # WTD_STATEACTION_CLOSE
     closed = emu.call(verify, 0xFFFFFFFFFFFFFFFF, action, trust_data)
-    print(f"wintrust.dll!WinVerifyTrust(CLOSE) -> {closed:#010x}")
     if closed:
         raise WinEmuError(f"关闭 WinVerifyTrust 状态失败，返回 {closed:#010x}")
+    return result, len(data), version, status, closed
 
 
-def main() -> None:
+@click.command(help=__doc__)
+@click.argument("pe", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=DEFAULT_PE)
+@click.option("-m", "--human", is_flag=True, help="在终端显示带颜色的结果。默认写入 build/reports/windows-apis.json")
+@click.option("--report", type=click.Path(path_type=Path, dir_okay=False), help="指定 JSON 报告路径")
+def main(pe: Path, human: bool, report: Path | None) -> None:
     """运行文件、签名及进程查询，默认读取 assets 中的已签名 DLL。"""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("pe", type=Path, nargs="?", default=DEFAULT_PE, help="带内嵌签名的 EXE 或 DLL")
-    args = parser.parse_args()
-    if not args.pe.is_file():
-        parser.error(f"找不到签名样本 {args.pe}")
-
     emu = Emulator(command_line=r"C:\demo\demo.exe")
     emu.configure_certificate_store("ROOT", ())
     scratch = emu.allocate(1024)
     try:
-        show_file(emu, scratch)
-        print(f"\nPE 样本 {args.pe.name}")
-        show_signature(emu, args.pe, scratch)
-        show_processes(emu, scratch)
+        handle, bytes_read, content, file_closed = query_file(emu, scratch)
+        query_result, signer_size, signer_version, trust_status, trust_closed = query_signature(emu, pe, scratch)
+        processes, threads, pids, image_path = query_processes(emu, scratch)
     finally:
         emu.free(scratch)
+
+    if report is None and not human:
+        report = DEFAULT_REPORT
+    if report is not None:
+        events, dropped = emu.take_events()
+        write_json_report(report, {
+            "file": {"handle": handle, "bytes_read": bytes_read, "content": content, "close_result": file_closed},
+            "signature": {
+                "sample": pe.name, "query_result": query_result, "signer_info_bytes": signer_size,
+                "signer_version": signer_version, "trust_status": trust_status, "close_status": trust_closed,
+            },
+            "processes": [asdict(process) for process in processes],
+            "threads": [asdict(thread) for thread in threads],
+            "enum_process_ids": pids,
+            "queried_image": {"pid": WORKER_PID, "path": image_path},
+            "apis": list(dict.fromkeys(event.name for event in events if event.kind == "api" and event.name)),
+            "dropped_events": dropped,
+        }, human=human)
+    if not human:
+        return
+
+    # 终端输出按演示步骤展示，用十六进制保留 Windows 状态码。
+    echo_api("kernel32.dll!CreateFileW", f"handle={handle:#x}")
+    echo_api("kernelbase.dll!ReadFile", f"{bytes_read} bytes, {content}")
+    echo_api("kernel32.dll!CloseHandle", str(file_closed))
+    click.secho(f"\nPE 样本 {pe.name}", fg="magenta")
+    echo_api("crypt32.dll!CryptQueryObject", str(query_result))
+    echo_api("crypt32.dll!CryptMsgGetParam", f"{signer_size} bytes, signer version={signer_version}")
+    detail = "（CERT_E_UNTRUSTEDROOT，guest ROOT 为空）" if trust_status == 0x800B0109 else ""
+    echo_api("wintrust.dll!WinVerifyTrust(VERIFY)", f"{trust_status:#010x}{detail}")
+    echo_api("wintrust.dll!WinVerifyTrust(CLOSE)", f"{trust_closed:#010x}")
+    click.secho("\n进程快照", fg="magenta")
+    for process in processes:
+        click.echo(f"  PID {process.pid}, PPID {process.parent_pid}, {process.thread_count} 个线程, {process.image}")
+    for thread in threads:
+        click.echo(f"  TID {thread.tid} -> PID {thread.owner_pid}")
+    echo_api("psapi.dll!EnumProcesses", str(pids))
+    echo_api("kernel32.dll!QueryFullProcessImageNameW", image_path)
+    if report is not None:
+        click.echo(f"报告 {report}")
 
 
 if __name__ == "__main__":

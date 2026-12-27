@@ -7,11 +7,11 @@ use std::{
 };
 
 use winemu_backend_unicorn::{Machine, Prot};
+use winemu_kernel::memory::MIN_USER_ADDRESS;
 use winemu_pe::{Export, Image, Symbol, page_align};
 
 use crate::{Error, TRAP_BASE, windows::ApiRegistry};
 
-pub(crate) const MIN_IMAGE_ADDRESS: u64 = 0x1_0000;
 const RELOCATION_START: u64 = 0x2_0000_0000;
 const IMAGE_ALIGNMENT: u64 = 0x1_0000;
 
@@ -114,7 +114,7 @@ impl Modules {
         symbol: &Symbol,
     ) -> Result<u64, Error> {
         let mut plan = LoadPlan::new(self, apis, &[]);
-        plan.resolve(library, symbol, &mut BTreeSet::new(), false)
+        plan.resolve(library, symbol, &mut BTreeSet::new(), false, None)
     }
 
     /// 在显式搜索目录中构建依赖图并解析 IAT，之后统一映射并发布模块。
@@ -227,8 +227,7 @@ impl<'a> LoadPlan<'a> {
                 .find(|other| base < other.base + u64::from(other.size) && other.base < base + size)
         };
         if let Some(base) = requested_base {
-            if !(MIN_IMAGE_ADDRESS..=TRAP_BASE - size).contains(&base)
-                || base % IMAGE_ALIGNMENT != 0
+            if !(MIN_USER_ADDRESS..=TRAP_BASE - size).contains(&base) || base % IMAGE_ALIGNMENT != 0
             {
                 return Err(Error::Input(
                     "显式 PE 基址必须在用户态映像区内并按 64 KiB 对齐",
@@ -242,7 +241,7 @@ impl<'a> LoadPlan<'a> {
             }
             return Ok(base);
         }
-        if (MIN_IMAGE_ADDRESS..=TRAP_BASE - size).contains(&preferred)
+        if (MIN_USER_ADDRESS..=TRAP_BASE - size).contains(&preferred)
             && preferred % IMAGE_ALIGNMENT == 0
             && overlaps(preferred).is_none()
         {
@@ -273,8 +272,13 @@ impl<'a> LoadPlan<'a> {
             let mut dependencies = BTreeSet::new();
             let mut fixups = Vec::with_capacity(imports.len());
             for import in imports {
-                let address =
-                    self.resolve(&import.library, &import.symbol, &mut dependencies, true)?;
+                let address = self.resolve(
+                    &import.library,
+                    &import.symbol,
+                    &mut dependencies,
+                    true,
+                    Some(&name),
+                )?;
                 fixups.push((base + u64::from(import.slot), address));
             }
             let planned = self.images.get_mut(&name).expect("已登记的装载条目");
@@ -292,16 +296,21 @@ impl<'a> LoadPlan<'a> {
         symbol: &Symbol,
         dependencies: &mut BTreeSet<String>,
         discover: bool,
+        importer: Option<&str>,
     ) -> Result<u64, Error> {
         let mut name = module_name(library);
         let mut symbol = symbol.clone();
         let mut visited = BTreeSet::new();
+        let mut forwarder = None;
         loop {
             if let Some(address) = self.apis.address(&name, &symbol) {
                 return Ok(address);
             }
             if is_contract(&name) {
-                if let Some(host) = self.apis.contract(&name) {
+                if let Some(host) = self
+                    .apis
+                    .contract_for(&name, forwarder.as_deref().or(importer))
+                {
                     host.clone_into(&mut name);
                 } else {
                     // 无系统 API-set 数据时，只为已经实现的核心 Win32 入口提供映射。
@@ -325,12 +334,18 @@ impl<'a> LoadPlan<'a> {
                 && !self.images.contains_key(&name)
                 && !self.loaded.images.contains_key(&name)
             {
-                if let Some(path) = find_dll(self.dirs, &name)? {
-                    let image = Image::parse(&read_pe(&path)?).map_err(|source| {
-                        Error::DependencyImage {
-                            path: path.clone(),
-                            source,
-                        }
+                let native_dir = self.apis.native_directory(&name).map(Path::to_path_buf);
+                let dirs = native_dir.as_ref().map_or(self.dirs, std::slice::from_ref);
+                if let Some(path) = find_dll(dirs, &name)? {
+                    let bytes = read_pe(&path)?;
+                    let image = if native_dir.is_some() {
+                        Image::parse_system_library(&bytes)
+                    } else {
+                        Image::parse(&bytes)
+                    }
+                    .map_err(|source| Error::DependencyImage {
+                        path: path.clone(),
+                        source,
                     })?;
                     if !image.is_dll {
                         return Err(Error::Input("依赖文件没有 PE DLL 标志"));
@@ -362,7 +377,8 @@ impl<'a> LoadPlan<'a> {
                         symbol: target,
                     },
                 )) => {
-                    dependencies.insert(name);
+                    dependencies.insert(name.clone());
+                    forwarder = Some(name);
                     name = module_name(library);
                     symbol = target.clone();
                 }

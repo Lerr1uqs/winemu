@@ -1,11 +1,10 @@
 """验证 Turing SDK DLL 的初始化、工厂导出及 item 的 Win32 API 依赖。"""
 
-import argparse
 from base64 import b64encode
 from collections import Counter
 from collections.abc import Iterable, Iterator
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
-import json
 import os
 from pathlib import Path
 import re
@@ -15,11 +14,16 @@ import time
 from typing import Literal, TypeAlias
 from uuid import UUID
 
+import click
+
 from winemu import CallContext, Emulator, EventLogEntry, Module, Service, WinEmuError
-from winemu.system_libraries import configured_system32
+from winemu._cli import echo_api, write_json_report
+from winemu._native_heap import HeapEvidence, heap_evidence
+from winemu.system_libraries import AssetError, configured_system32
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DLL = ROOT / "assets" / "TestcaseCtfTuringSDK.dll"
+REPORTS = ROOT / "build" / "reports"
 FACTORY_IID = UUID("2aee0867-3819-4edb-b2e6-5c0a429ee887").bytes_le
 
 
@@ -74,6 +78,17 @@ class ItemResult:
     error: str | None = None
     dropped_events: int = 0
     fast_fail_reason: int | None = None
+    native_heap: HeapEvidence | None = None
+
+
+@dataclass(frozen=True)
+class FactoryResult:
+    """记录一次工厂导出调用的输入分支和实际返回。"""
+
+    label: str
+    symbol: str | int
+    status: int
+    object_address: int
 
 
 def install_host_timers(emu: Emulator) -> None:
@@ -283,6 +298,7 @@ def install_crt_synchronization(emu: Emulator) -> None:
         return 0
 
     @emu.hook_api("kernel32.dll", "FlsAlloc")
+    @emu.hook_api("kernelbase.dll", "FlsAlloc")
     def fls_alloc(ctx: CallContext) -> int:
         """为 CRT 的 fiber-local 状态登记槽位。"""
         index = len(fibers)
@@ -290,6 +306,7 @@ def install_crt_synchronization(emu: Emulator) -> None:
         return index
 
     @emu.hook_api("kernel32.dll", "FlsGetValue")
+    @emu.hook_api("kernelbase.dll", "FlsGetValue")
     def fls_get(ctx: CallContext) -> int:
         """读取当前线程的 FLS 值。"""
         index = ctx.arg(0)
@@ -297,6 +314,7 @@ def install_crt_synchronization(emu: Emulator) -> None:
         return fiber_values.get((ctx.thread, index), 0)
 
     @emu.hook_api("kernel32.dll", "FlsSetValue")
+    @emu.hook_api("kernelbase.dll", "FlsSetValue")
     def fls_set(ctx: CallContext) -> int:
         """更新当前线程的 FLS 值。"""
         index = ctx.arg(0)
@@ -361,7 +379,7 @@ def register_unreached_imports(emu: Emulator, imports: Iterable[Import]) -> None
                 raise MissingImport(library, export, caller)
 
 
-def verify_factory(emu: Emulator, module: Module) -> None:
+def verify_factory(emu: Emulator, module: Module) -> list[FactoryResult]:
     """实际调用正常和错误分支，验证导出序号和单例对象返回。"""
     inputs = (
         ("未知接口 ID", "createTSObject", bytes(16), 1),
@@ -370,11 +388,12 @@ def verify_factory(emu: Emulator, module: Module) -> None:
     )
     pair = emu.allocate(24)
     singleton = 0
+    results = []
     for label, symbol, identifier, expected in inputs:
         emu.write(pair, identifier + bytes(8))
         code = emu.call(emu.resolve(module, symbol), pair, pair + 16) & 0xFFFF
         instance = int.from_bytes(emu.read(pair + 16, 8), "little")
-        print(f"{label}  status={code}  object={instance:#x}")
+        results.append(FactoryResult(label, symbol, code, instance))
         if code != expected or bool(instance) != (expected == 0):
             raise WinEmuError(f"{label} 返回值与接口约定不符")
         if instance:
@@ -385,6 +404,7 @@ def verify_factory(emu: Emulator, module: Module) -> None:
                 raise WinEmuError("重复调用没有返回同一实例")
             singleton = instance
     emu.free(pair)
+    return results
 
 
 def guest_pointer(emu: Emulator, address: int) -> int:
@@ -420,9 +440,11 @@ def item_functions(emu: Emulator, module: Module) -> dict[int, tuple[int, int]]:
 
 def prepare(
     dll: Path, imports: Iterable[Import], occupant: Path | None, system32: Path | None = None, base: int | None = None,
-) -> tuple[Emulator, Module]:
+    *, native_heap: bool = False,
+) -> tuple[Emulator, Module, str | None]:
     """装载一个独立的测试进程，注册明确范围内的 Win32 语义。"""
     emu = Emulator(command_line=r"C:\winemu\fixture.exe")
+    asset = emu.enable_native_heap(system32) if native_heap and system32 is not None else None
     emu.configure_volume("C:", 64 * 1024 * 1024)
     emu.enable_wmi_inventory()
     emu.enable_tpm_inventory()
@@ -438,17 +460,17 @@ def prepare(
     if occupant:
         emu.mount_file(r"C:\winemu" + "\\" + occupant.name, occupant.read_bytes())
         emu.load(occupant)
-    if system32 is not None:
+    if system32 is not None and not native_heap:
         emu.enable_native_pointer_codec(system32 / "ntdll.dll")
     install_host_timers(emu)
     install_crt_environment(emu, dll)
     install_crt_synchronization(emu)
     install_binary_encoding(emu)
     register_unreached_imports(emu, imports)
-    return emu, emu.load(dll, initialize=False, base=base)
+    return emu, emu.load(dll, initialize=False, base=base), asset
 
 
-def audit_item(emu: Emulator, item: int, entry: tuple[int, int]) -> ItemResult:
+def audit_item(emu: Emulator, item: int, entry: tuple[int, int], *, heap_asset: str | None = None) -> ItemResult:
     """调用真实 item 回调，保留 API 轨迹和退出状态。"""
     emu.take_events()
     function, invoke = entry
@@ -457,14 +479,21 @@ def audit_item(emu: Emulator, item: int, entry: tuple[int, int]) -> ItemResult:
     status: Literal["returned", "missing_api", "guest_error"] = "returned"
     missing = None
     error = None
-    try:
-        if emu.call(invoke, function, output) != output:
-            raise WinEmuError("回调没有返回 std::string 的返回区地址")
-    except MissingImport as failure:
-        status, missing, error = "missing_api", failure.api, str(failure)
-    except WinEmuError as failure:
-        status, error = "guest_error", str(failure)
+    with (emu.trace(limit=200_000) if heap_asset else nullcontext()) as trace:
+        try:
+            if emu.call(invoke, function, output) != output:
+                raise WinEmuError("回调没有返回 std::string 的返回区地址")
+        except MissingImport as failure:
+            status, missing, error = "missing_api", failure.api, str(failure)
+        except WinEmuError as failure:
+            status, error = "guest_error", str(failure)
     events, dropped = emu.take_events()
+    evidence = None
+    if heap_asset is not None and trace is not None:
+        evidence = heap_evidence(emu, trace.instructions, events, heap_asset)
+        evidence["dropped_instructions"] = trace.dropped
+        if item == 3014 and status == "returned" and (trace.dropped or dropped or not evidence["native_heap_executed"]):
+            status, error = "guest_error", "item 3014 缺少完整的原生堆分配和释放记录"
     apis = list(dict.fromkeys(event.name for event in events if event.kind == "api" and event.name))
     device_results: dict[str, list[int]] = {}
     fast_fail = next((event.value for event in events if event.kind == "fast_fail"), None)
@@ -476,74 +505,155 @@ def audit_item(emu: Emulator, item: int, entry: tuple[int, int]) -> ItemResult:
             device_results.setdefault(event.name, []).append(event.value)
     return ItemResult(
         item=item, status=status, apis=apis, device_api_results=device_results,
-        missing=missing, error=error, dropped_events=dropped, fast_fail_reason=fast_fail,
+        missing=missing, error=error, dropped_events=dropped, fast_fail_reason=fast_fail, native_heap=evidence,
     )
 
 
 def audit_items(
     dll: Path, imports: tuple[Import, ...], occupant: Path | None, system32: Path | None = None, base: int | None = None,
+    *, item: int | None = None, show_progress: bool = True, native_heap: bool = False,
 ) -> list[ItemResult]:
-    """遍历实际注册的全部 item，在单项失败后用新进程继续验收。"""
-    initial, reference = prepare(dll, imports, occupant, system32, base)
+    """运行指定 item，或用独立 guest 遍历实际注册的全部 item。"""
+    initial, reference, asset = prepare(dll, imports, occupant, system32, base, native_heap=native_heap)
     initial.initialize()
-    identifiers = sorted(item_functions(initial, reference))
+    entries = item_functions(initial, reference)
+    if item is not None:
+        if item not in entries:
+            raise click.BadParameter(f"SDK 没有注册 item {item}", param_hint="--item")
+        return [audit_item(initial, item, entries[item], heap_asset=asset)]
+
     results = []
-    for item in identifiers:
-        emu, module = prepare(dll, imports, occupant, system32, base)
+    for identifier in sorted(entries):
+        emu, module, asset = prepare(dll, imports, occupant, system32, base, native_heap=native_heap)
         emu.initialize()
-        result = audit_item(emu, item, item_functions(emu, module)[item])
+        result = audit_item(emu, identifier, item_functions(emu, module)[identifier], heap_asset=asset)
         results.append(result)
-        print(f"item {item:<5} {result.status:<12} {result.error or ''}")
+        if show_progress:
+            echo_item_status(result)
     return results
 
 
-def print_summary(results: list[ItemResult], report: Path | None, *, native_pointer_codec: bool) -> None:
-    """汇总首个未实现的 API，另存可重复比对的验收结果。"""
+def echo_item_status(result: ItemResult) -> None:
+    """突出正常返回、缺失 API 和 guest 执行错误。"""
+    colors = {"returned": "green", "missing_api": "yellow", "guest_error": "red"}
+    status = click.style(result.status, fg=colors[result.status])
+    click.echo(f"item {result.item}  {status}")
+    if result.error:
+        click.echo(f"  {result.error}", err=True)
+
+
+def show_item(result: ItemResult) -> None:
+    """在终端列出一次回调实际命中的 API 及已采集的设备返回值。"""
+    echo_item_status(result)
+    if result.apis:
+        click.echo("调用的 API（按首次出现顺序）")
+        for api in result.apis:
+            values = result.device_api_results.get(api, ())
+            echo_api(api, ", ".join(f"{value:#x}" for value in values), indent="  ")
+    for name, values in result.device_api_results.items():
+        if name not in result.apis:
+            echo_api(name, ", ".join(f"{value:#x}" for value in values), indent="  ")
+    if result.dropped_events:
+        click.secho(f"丢弃事件 {result.dropped_events} 条", fg="yellow")
+    if result.native_heap is not None:
+        click.echo("原生堆入口")
+        for name, binding in result.native_heap["bindings"].items():
+            if binding["executed"]:
+                echo_api(name, f"{binding['module']} {binding['address']:#x}", indent="  ")
+
+
+def present_audit(
+    results: list[ItemResult], report: Path | None, *, human: bool, native_pointer_codec: bool,
+) -> None:
+    """把同一份审计结果写入 JSON 文件或显示在终端。"""
     counts = Counter(item.status for item in results)
     missing = Counter(item.missing for item in results if item.missing is not None)
-    print(f"共 {len(results)} 项，正常返回 {counts['returned']}，"
-          f"缺少 API {counts['missing_api']}，其他执行错误 {counts['guest_error']}")
-    for api, occurrences in sorted(missing.items(), key=lambda entry: (-entry[1], entry[0])):
-        print(f"  {occurrences:3}  {api}")
     if report is not None:
-        report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text(json.dumps({
+        write_json_report(report, {
             "total_items": len(results),
             "returned_validation": "callback ABI",
             "native_pointer_codec": native_pointer_codec,
             "counts": counts,
             "first_missing_apis": missing,
-            "items": [asdict(item) for item in results],
-        }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"报告 {report}")
-
-
-def main() -> None:
-    """从 PE 装载运行到工厂返回，可选验证首选基址冲突。"""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dll", type=Path, default=DEFAULT_DLL)
-    parser.add_argument("--occupy-with", type=Path, help="先加载该 DLL，以验证测试库的重定位")
-    parser.add_argument("--base", type=lambda value: int(value, 0), help="显式指定测试库的装载基址")
-    parser.add_argument("--items", action="store_true", help="逐项审计 DLL 注册的全部 item")
-    parser.add_argument("--report", type=Path, help="将 --items 的审计结果写成 JSON")
-    parser.add_argument("--system32", type=Path, help="从授权目录装载原生 ntdll 支持指针编解码")
-    args = parser.parse_args()
-    system32 = configured_system32(args.system32)
-    imports = tuple(pe_imports(args.dll))
-    if args.items:
-        print_summary(
-            audit_items(args.dll, imports, args.occupy_with, system32, args.base), args.report,
-            native_pointer_codec=system32 is not None,
-        )
+            "items": [{key: value for key, value in asdict(item).items() if key != "native_heap" or value is not None}
+                      for item in results],
+        }, human=human)
+    if not human:
         return
-    if args.report is not None:
-        parser.error("--report 需要与 --items 一起使用")
-    emu, module = prepare(args.dll, imports, args.occupy_with, system32, args.base)
+
+    click.echo(f"共 {len(results)} 项，正常返回 {counts['returned']}，"
+               f"缺少 API {counts['missing_api']}，其他执行错误 {counts['guest_error']}")
+    for api, occurrences in sorted(missing.items(), key=lambda entry: (-entry[1], entry[0])):
+        click.echo(f"  {occurrences:3}  {api}")
+    if report is not None:
+        click.echo(f"报告 {report}")
+
+
+@click.command(help=__doc__)
+@click.option("--dll", type=click.Path(path_type=Path, dir_okay=False), default=DEFAULT_DLL, show_default=True)
+@click.option("--occupy-with", type=click.Path(path_type=Path, dir_okay=False), help="先加载该 DLL，以验证重定位")
+@click.option("--base", help="指定 DLL 装载基址，支持十进制和 0x 十六进制")
+@click.option("--items", is_flag=True, help="逐项审计 DLL 注册的全部 item")
+@click.option("--item", type=int, help="只执行指定的 item 并记录 API 调用")
+@click.option("--report", type=click.Path(path_type=Path, dir_okay=False), help="指定 JSON 报告路径")
+@click.option("--system32", type=click.Path(path_type=Path, file_okay=False), help="提供 Windows x64 系统库")
+@click.option("--native-heap", is_flag=True, help="使用真实 kernel32 和 ntdll 的堆路径")
+@click.option("-m", "--human", is_flag=True, help="在终端显示带颜色的结果。默认将 JSON 写入 build/reports")
+def main(
+    dll: Path, occupy_with: Path | None, base: str | None, items: bool, item: int | None, report: Path | None,
+    system32: Path | None, human: bool, native_heap: bool,
+) -> None:
+    """从 PE 装载运行到工厂返回，可选验证首选基址冲突。"""
+    if items and item is not None:
+        raise click.UsageError("--items 和 --item 只能选一个")
+    try:
+        image_base = int(base, 0) if base is not None else None
+    except ValueError as error:
+        raise click.BadParameter("需要十进制或 0x 十六进制整数", param_hint="--base") from error
+
+    system32 = configured_system32(system32)
+    if native_heap and system32 is None:
+        raise click.UsageError("--native-heap 需要 Windows x64 系统库")
+    if native_heap and not items and item is None:
+        raise click.UsageError("--native-heap 需要与 --item 或 --items 一起使用")
+    imports = tuple(pe_imports(dll))
+    if items or item is not None:
+        if report is None and not human:
+            stem = "turing-items" if items else f"turing-item-{item}"
+            report = REPORTS / (f"{stem}-native-heap.json" if native_heap else f"{stem}.json")
+        try:
+            results = audit_items(
+                dll, imports, occupy_with, system32, image_base, item=item, show_progress=human, native_heap=native_heap,
+            )
+        except (AssetError, OSError, ValueError, WinEmuError) as error:
+            raise click.ClickException(str(error)) from error
+        if item is not None and human:
+            show_item(results[0])
+        present_audit(results, report, human=human, native_pointer_codec=system32 is not None and not native_heap)
+        failed = sum(result.status != "returned" for result in results)
+        if failed:
+            raise click.ClickException(f"{failed} 项回调执行失败")
+        return
+
+    emu, module, _ = prepare(dll, imports, occupy_with, system32, image_base)
     with emu.trace(module.base, module.base + module.size, limit=200_000) as trace:
         emu.initialize()
-        print(f"{module.name}  base={module.base:#x}  TLS 和 DllMain 初始化成功")
-        verify_factory(emu, module)
-    print(f"guest 指令 {len(trace.instructions)}，超出追踪限额 {trace.dropped}")
+        factory = verify_factory(emu, module)
+    if report is None and not human:
+        report = REPORTS / "turing-factory.json"
+    if report is not None:
+        write_json_report(report, {
+            "module": module.name, "base": module.base, "initialized": True,
+            "native_pointer_codec": system32 is not None, "factory_calls": [asdict(call) for call in factory],
+            "guest_instructions": len(trace.instructions), "dropped_instructions": trace.dropped,
+        }, human=human)
+    if human:
+        click.secho(f"{module.name}  base={module.base:#x}  TLS 和 DllMain 初始化成功", fg="green")
+        for call in factory:
+            echo_api(call.label, f"status={call.status}  object={call.object_address:#x}")
+        click.echo(f"guest 指令 {len(trace.instructions)}，超出追踪限额 {trace.dropped}")
+        if report is not None:
+            click.echo(f"报告 {report}")
 
 
 if __name__ == "__main__":

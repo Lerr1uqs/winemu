@@ -1,5 +1,5 @@
 [package]
-name = "winemu-windows"
+name = "winemu-kernel"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,4 +8,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+thiserror.workspace = true
+winemu-backend-unicorn.workspace = true
+winemu-pe.workspace = true
 zerocopy.workspace = true

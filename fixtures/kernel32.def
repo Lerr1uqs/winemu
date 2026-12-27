@@ -1,5 +1,8 @@
 LIBRARY KERNEL32.dll
 EXPORTS
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
     InitOnceBeginInitialize
     InitOnceComplete
     GetCurrentProcessId

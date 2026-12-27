@@ -1,4 +1,4 @@
-//! Windows 10 / 11 API-set namespace v6 的默认宿主映射。
+//! Windows x64 API-set namespace v6 的宿主映射。
 
 use std::collections::BTreeMap;
 use zerocopy::{FromBytes, Immutable, KnownLayout, byteorder::little_endian::U32};
@@ -36,6 +36,30 @@ struct Value {
     host_length: U32,
 }
 
+/// 合约的默认宿主及针对导入方的覆盖。
+#[derive(Default)]
+pub struct Contract {
+    default: Option<String>,
+    aliases: BTreeMap<String, String>,
+}
+
+impl Contract {
+    /// 导入方有显式宿主时采用覆盖，否则返回默认宿主。
+    pub fn host(&self, importer: Option<&str>) -> Option<&str> {
+        importer
+            .and_then(|name| self.aliases.get(name))
+            .or(self.default.as_ref())
+            .map(String::as_str)
+    }
+}
+
+/// v6 命名空间按去掉末尾版本号的合约名查找。
+#[must_use]
+pub fn contract_key(name: &str) -> Option<&str> {
+    let (key, revision) = name.strip_suffix(".dll")?.rsplit_once('-')?;
+    (!revision.is_empty() && revision.bytes().all(|byte| byte.is_ascii_digit())).then_some(key)
+}
+
 /// 读取命名空间内部按字节偏移定位的 UTF-16LE 字符串。
 fn utf16(bytes: &[u8], offset: U32, size: U32) -> Option<String> {
     let offset = offset.get() as usize;
@@ -53,9 +77,9 @@ fn utf16(bytes: &[u8], offset: U32, size: U32) -> Option<String> {
     .ok()
 }
 
-/// 从系统 apisetschema.dll 的 .apiset 节读取默认宿主路由。
+/// 从系统 apisetschema.dll 读取哈希名称及其宿主列表。
 #[must_use]
-pub fn parse(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
+pub fn parse(bytes: &[u8]) -> Option<BTreeMap<String, Contract>> {
     let (header, _) = Header::ref_from_prefix(bytes).ok()?;
     if header.version.get() != 6 {
         return None;
@@ -66,17 +90,24 @@ pub fn parse(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
     for _ in 0..header.count.get() {
         let (entry, rest) = Entry::ref_from_prefix(entries).ok()?;
         entries = rest;
+        let key = utf16(bytes, entry.name, entry.hashed_length)?.to_ascii_lowercase();
+        let mut contract = Contract::default();
         let mut values = bytes.get(entry.values.get() as usize..)?;
         for _ in 0..entry.value_count.get() {
             let (value, rest) = Value::ref_from_prefix(values).ok()?;
             values = rest;
-            if value.alias_length.get() == 0 && value.host_length.get() != 0 {
-                let contract = utf16(bytes, entry.name, entry.name_length)?.to_ascii_lowercase();
-                let host = utf16(bytes, value.host, value.host_length)?.to_ascii_lowercase();
-                routes.insert(format!("{contract}.dll"), host);
-                break;
+            if value.host_length.get() == 0 {
+                continue;
+            }
+            let host = utf16(bytes, value.host, value.host_length)?.to_ascii_lowercase();
+            if value.alias_length.get() == 0 {
+                contract.default = Some(host);
+            } else {
+                let alias = utf16(bytes, value.alias, value.alias_length)?.to_ascii_lowercase();
+                contract.aliases.insert(alias, host);
             }
         }
+        routes.insert(key, contract);
     }
     Some(routes)
 }

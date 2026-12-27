@@ -3,7 +3,7 @@ resolver = "3"
 members = [
     "emulator/pe",
     "emulator/backends/unicorn",
-    "emulator/os/windows",
+    "emulator/kernel",
     "emulator/guest-runtime",
     "emulator/bindings/python",
     "emulator/integrated-test",
@@ -17,7 +17,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 winemu-pe = { path = "emulator/pe" }
 winemu-backend-unicorn = { path = "emulator/backends/unicorn" }
-winemu-windows = { path = "emulator/os/windows" }
+winemu-kernel = { path = "emulator/kernel" }
 winemu-guest-runtime = { path = "emulator/guest-runtime" }
 object = { version = "0.39", default-features = false, features = ["pe", "read_core", "std", "unaligned"] }
 pyo3 = { version = "0.24", features = ["abi3-py311", "extension-module"] }

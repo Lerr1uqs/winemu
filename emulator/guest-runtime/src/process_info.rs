@@ -1,8 +1,8 @@
 //! guest 自省、虚拟进程清单、映像路径和 Tool Help 快照。
 
 use winemu_backend_unicorn::Prot;
-use winemu_windows::{
-    Builtin, PROCESS_ID,
+use winemu_kernel::{
+    PROCESS_ID,
     processes::{PROCESS_QUERY, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, VirtualProcess},
     snapshot::{ProcessEntry, ProcessEntryArgs, Snapshot, ThreadEntry, ThreadEntryArgs},
 };
@@ -10,7 +10,7 @@ use zerocopy::IntoBytes;
 
 use crate::{
     Error, GuestRuntime,
-    windows::{dword, text_bytes},
+    windows::{Builtin, dword, text_bytes},
 };
 
 const ERROR_ACCESS_DENIED: u32 = 5;

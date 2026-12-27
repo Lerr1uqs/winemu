@@ -6,16 +6,26 @@ WinEmu 是一个用 Python 编写补环境脚本、由 Rust 和 Unicorn 执行 W
 
 宿主需要 Rust 1.85 或更新版本、uv、CMake、可用的 C/C++ 工具链和 libclang。构造测试 PE 另外需要 LLVM 的 `clang`、`lld-link` 和 `llvm-dlltool`。它们通过 `PATH` 查找，也可以分别设置 `WINEMU_CLANG`、`WINEMU_LLD_LINK`、`WINEMU_DLLTOOL`。Python 扩展使用 CPython 3.11+ 的稳定 ABI，项目默认用 uv 选择 3.13。
 
+全量测试还需要宿主的 `openssl` 和 `osslsigncode`，用于生成测试证书、签名 PE 和验证 `WinVerifyTrust`。Ubuntu 24.04 可以通过系统包管理器安装这两个工具。
+
+```sh
+sudo apt install openssl osslsigncode
+```
+
+`scripts/full_test.py` 会在开始构建前检查签名测试所需工具。手动安装的 `osslsigncode` 可以通过 `PATH` 或 `WINEMU_TRUST_VERIFIER` 指定。
+
 ```sh
 uv sync --locked
 uv run python scripts/build_fixtures.py
-uv run python examples/run_fixture.py build/fixtures/main.exe
+uv run python examples/run_fixture.py --human
 uv run python scripts/full_test.py --keep-logs
 ```
 
+执行示例默认把 JSON 写到 `build/reports/`，标准输出只打印一行报告路径，便于 Agent 直接读取文件。加 `--human` 或 `-m` 会在终端显示结果，并用颜色区分 API、返回值和执行状态。两种模式都可以用 `--report PATH` 指定 JSON 输出路径。
+
 ### Windows 系统库资源
 
-WinEmu 沿用 Rundroid 的独立资源缓存。首批为 `ntdll.dll`，用于执行真实 Windows 系统库及指针编解码。可附带同一份 Windows 的 `apisetschema.dll`，用于解析 API-set。当前 SDK 验收中，`kernel32`、`kernelbase`、`crypt32` 和 `wintrust` 的相关接口由 WinEmu 提供，真实整库装载还需要延迟导入支持。
+WinEmu 沿用 Rundroid 的独立资源缓存。默认导入 `ntdll.dll`，用于执行真实系统库导出及指针编解码。同一 Windows 安装的 `apisetschema.dll` 用于解析 API-set，原生堆模式还需要 `kernel32.dll` 和 `kernelbase.dll`。
 
 ```sh
 uv run winemu-system-libs import --system32 /mnt/c/Windows/System32
@@ -31,14 +41,29 @@ Windows 上用 `C:\Windows\System32` 作为导入路径。导入检查 AMD64 PE3
 
 本地 wheel 可用 `uv build --wheel` 构建。发行前需要确认 WinEmu 自身的发布许可和其 [Unicorn 依赖的许可证](https://github.com/unicorn-engine/unicorn/blob/master/COPYING)。
 
+### 原生 Windows 堆
+
+原生堆模式在同一个 guest 内执行真实 `kernel32.dll`、`KernelBase.dll` 和 `ntdll.dll` 的堆路径。WinEmu 按真实 PE 导出和转发绑定 `GetProcessHeap`、`HeapAlloc`、`HeapFree`。原生 `ntdll.dll` 初始化并维护堆，WinEmu 在实际执行 x64 `syscall` 时处理引导和虚拟内存服务。
+
+```sh
+uv run winemu-system-libs import --native-heap --system32 /mnt/c/Windows/System32
+uv run python scripts/build_fixtures.py
+uv run python cases/native_heap.py
+uv run python cases/turing_sdk.py --item 3014 --native-heap -m
+```
+
+两个用例都支持 `--system32` 指定授权资产目录、`-m` 查看终端结果、`--report` 指定 JSON 路径。默认报告为 `build/reports/native-heap.json` 和 `build/reports/turing-item-3014-native-heap.json`。前者记录真实导出目标、堆代码执行与 syscall，后者还记录 SDK 回调的 Windows API。小块分配可能直接复用堆页，因此 syscall 证据由大块分配 fixture 验收。
+
+当前验证的 `ntdll.dll` 来自 Windows x64 `10.0.26100.7705`，CodeView PDB 身份为 `E010FE8B-E35C-4C96-1B7E-7658B5BCAE9D`，age 为 1。堆管理器的原生引导入口由这个身份选择。其他版本需要对应引导配置，未覆盖的 syscall 会报告服务号和地址。Python 脚本也可在装载目标 PE 前调用 `emu.enable_native_heap(system32)`。
+
 ## 验证项目资产
 
 本地有 `assets/TestcaseCtfTuringSDK.dll` 时，运行以下用例。它实际执行 TLS/DllMain 和按名称、序号调用的 `createTSObject`，检查有效 ID、未知 ID 与单例对象。第二组调用先占用首选基址，验证目标重定位后仍可返回对象。
 
 ```sh
-uv run python cases/turing_sdk.py
+uv run python cases/turing_sdk.py --human
 uv run python scripts/build_fixtures.py
-uv run python cases/turing_sdk.py --occupy-with build/fixtures/leaf.dll
+uv run python cases/turing_sdk.py --occupy-with build/fixtures/leaf.dll --human
 ```
 
 此用例在 Python 中补齐命中的 Windows CRT 和同步 API。时间查询由宿主时钟提供，虚拟时钟待实现。其余导入若被实际调用会带模块名、API 和 caller 报错。直接使用本机完整 System32 时，依赖 `kernel32.dll` 的延迟导入仍待支持。
@@ -46,10 +71,17 @@ uv run python cases/turing_sdk.py --occupy-with build/fixtures/leaf.dll
 在同一个脚本里可以逐项运行 DLL 注册的回调，检查实际触发的 Windows 接口。
 
 ```sh
-uv run python cases/turing_sdk.py --items --report build/turing-items.json
+uv run python cases/turing_sdk.py --items
 ```
 
-每项在独立 guest 中运行，报告包含 item ID、正常返回或故障状态、实际 API 调用以及首个缺失的导入。正常返回表示函数按 ABI 完成，业务数据有效性需要单独验证。审计记录只包含执行状态和 API 元数据。
+每项在独立 guest 中运行。默认报告 `build/reports/turing-items.json` 包含 item ID、正常返回或故障状态、实际 API 调用以及首个缺失的导入。正常返回表示函数按 ABI 完成，业务数据有效性需要单独验证。审计记录只包含执行状态和 API 元数据。
+
+只运行一项时用 `--item` 指定 ID。例如 item 3014 会访问固件和 WMI，默认报告为 `build/reports/turing-item-3014.json`。加 `-m` 可在终端查看实际调用的 API 和已记录的设备返回值。
+
+```sh
+uv run python cases/turing_sdk.py --item 3014
+uv run python cases/turing_sdk.py --item 3014 -m
+```
 
 ## Python 入口
 
@@ -127,7 +159,7 @@ emu.configure_processes([
 
 Tool Help 进程与线程快照包含当前 guest 的实际调度状态和配置的只读条目。`EnumProcesses` 返回同一清单的 PID。虚拟进程可用 `OpenProcess` 打开查询句柄，再用 `GetProcessId` 或 `QueryFullProcessImageNameW` 读取身份和路径。`ReadProcessMemory` 读取当前进程实际映射且可读的 guest 页。
 
-在仓库根目录运行 `uv run python examples/run_windows_apis.py` 可查看进程树、线程归属和映像路径，以及文件和签名接口的返回值。
+在仓库根目录运行 `uv run python examples/run_windows_apis.py -m` 可查看进程树、线程归属和映像路径，以及文件和签名接口的返回值。省略 `-m` 时，结果和 API 清单会写入 `build/reports/windows-apis.json`。
 
 ### 虚拟设备清单
 
@@ -155,7 +187,7 @@ emu.enable_tpm_inventory()
 uv run python cases/turing_sdk.py --items --system32 /path/to/System32 --report build/turing-items.json
 ```
 
-脚本执行 DLL 注册的全部回调。`--system32` 只为该用例加载 `ntdll.dll` 的指针编解码能力。报告包含首个缺失 API、相关返回值和 TPM 指令状态。`returned` 表示回调按 ABI 返回，业务结果需要查看具体查询和协议返回值。
+脚本执行 DLL 注册的全部回调。默认模式下，`--system32` 为该用例提供独立 guest 中的原生指针编解码。加 `--native-heap` 启用同进程的真实堆路径。报告包含首个缺失 API、相关返回值和 TPM 指令状态。`returned` 表示回调按 ABI 返回，业务结果需要查看具体查询和协议返回值。
 
 用 `--base 0x200000000` 在相同 DLL 图中验证重定位。`--occupy-with` 会额外加载一个 DLL，用于验证冲突地址及多模块场景。进程触发 fast-fail 时，报告保留 guest 的原始失败原因。
 
@@ -164,8 +196,8 @@ uv run python cases/turing_sdk.py --items --system32 /path/to/System32 --report 
 - PE32+ AMD64 用户态 EXE/DLL。支持基址冲突后的 DIR64 修正、静态导入的多 DLL 装载、导出转发、静态 TLS 和 DLL 初始化。默认从目标目录、`dll_dirs` 和 `system32` 查找 DLL。
 - Win32 API 首批实现覆盖进程身份、命令行、环境变量、模块句柄和动态装载、线程调度和等待、COM apartment 初始化、页分配、堆的基本分配、注册表、只读文件和标准输出。A 版字符串按 UTF-8 投影，W 版按 UTF-16LE 投影。
 - 线程在一个宿主线程内按指令时间片调度，使用独立的栈、TEB、LastError 和 TLS。当前支持线程句柄等待、`Sleep` 和有限超时。
-- 静态加载遇到缺失导入会给出 DLL 和符号名。普通 DLL 可用 Python 补环境或从已配置的目录取得。真实系统库已验收的路径是 System32 的 `ntdll.dll!RtlCompareMemory`。
-- 当前尚缺完整 NT syscall、SEH/unwind、延迟导入、API-set 的按导入者覆盖、PEB 模块链表、GUI 和完整 Windows API 覆盖。系统 COM 服务当前覆盖进程内类和本地 WMI 清单。调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。页保护实现覆盖显式分配区间，Win32 的虚拟内存、文件和注册表 API 是子集。
+- 静态加载遇到缺失导入会给出 DLL 和符号名。普通 DLL 可用 Python 补环境或从已配置的目录取得。真实系统库验收覆盖 `ntdll.dll!RtlCompareMemory` 和上述 Windows 堆路径。
+- 当前尚缺完整 NT syscall、SEH/unwind、通用延迟导入、PEB 模块链表、GUI 和完整 Windows API 覆盖。系统 COM 服务当前覆盖进程内类和本地 WMI 清单。调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。页保护实现覆盖显式分配区间，Win32 的虚拟内存、文件和注册表 API 是子集。
 - 验收宿主为 Linux/WSL。Windows 和 macOS 宿主的发行构建与验证仍待完成。
 
 [设计说明](design.md) · [结构和执行流程](visualized/index.html)

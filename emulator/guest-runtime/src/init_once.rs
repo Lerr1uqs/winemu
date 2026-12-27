@@ -1,6 +1,6 @@
 //! 以 guest 线程调度实现 Windows 一次性初始化对象。
 
-use winemu_windows::Builtin;
+use crate::windows::Builtin;
 
 use crate::{
     Error, GuestRuntime,

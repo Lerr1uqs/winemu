@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, fmt};
 
 use object::{
-    LittleEndian as LE, pe,
+    LittleEndian as LE, Object, pe,
     read::pe::{ExportTarget, ImageOptionalHeader, Import as PeImport, PeFile64},
 };
 use thiserror::Error;
@@ -13,6 +13,13 @@ pub const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
 const PAGE_SHIFT: u32 = 12;
 const PE_PAGE_SIZE: u32 = 1 << PAGE_SHIFT;
 const MAX_IMAGE_SIZE: u32 = 512 * 1024 * 1024;
+
+/// 读取 PE `CodeView` 记录中的 PDB 身份，用于选择和映像匹配的引导入口。
+pub fn pdb_identity(bytes: &[u8]) -> Result<Option<([u8; 16], u32)>, Error> {
+    Ok(PeFile64::parse(bytes)?
+        .pdb_info()?
+        .map(|info| (info.guid(), info.age())))
+}
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -116,6 +123,16 @@ pub struct Image {
 impl Image {
     /// 解析可执行映像并检查节、重定位和 IAT 所引用的地址。
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        Self::parse_image(bytes, false)
+    }
+
+    /// 仅用于按需运行的系统库，延迟导入保留映像自带的 thunk。
+    pub fn parse_system_library(bytes: &[u8]) -> Result<Self, Error> {
+        Self::parse_image(bytes, true)
+    }
+
+    /// 共用映像边界检查，仅受信系统库允许保留延迟导入 thunk。
+    fn parse_image(bytes: &[u8], allow_delay_imports: bool) -> Result<Self, Error> {
         let file = PeFile64::parse(bytes)?;
         let nt = file.nt_headers();
         let flags = nt.file_header.characteristics.get(LE);
@@ -124,13 +141,18 @@ impl Image {
         {
             return Err(Error::Unsupported("仅支持 Windows x64 的可执行映像"));
         }
-        for (directory, feature) in [
-            (pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, "延迟导入"),
-            (pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR, "托管 PE"),
-        ] {
-            if file.data_directory(directory).is_some() {
-                return Err(Error::Unsupported(feature));
-            }
+        if !allow_delay_imports
+            && file
+                .data_directory(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+                .is_some()
+        {
+            return Err(Error::Unsupported("延迟导入"));
+        }
+        if file
+            .data_directory(pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
+            .is_some()
+        {
+            return Err(Error::Unsupported("托管 PE"));
         }
 
         let optional = &nt.optional_header;

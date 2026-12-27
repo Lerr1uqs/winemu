@@ -10,6 +10,6 @@ workspace = true
 [dependencies]
 winemu-pe.workspace = true
 winemu-backend-unicorn.workspace = true
-winemu-windows.workspace = true
+winemu-kernel.workspace = true
 thiserror.workspace = true
 zerocopy.workspace = true

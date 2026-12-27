@@ -1,9 +1,6 @@
 //! 将 Win32 命令创建投影成可由 Python 提供结果的 guest 停点。
 
-use winemu_windows::{
-    Builtin,
-    processes::{STDERR, STDOUT},
-};
+use winemu_kernel::processes::{STDERR, STDOUT};
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout,
     byteorder::little_endian::{U32, U64},
@@ -11,7 +8,7 @@ use zerocopy::{
 
 use crate::{
     Error, GuestEvent, GuestRuntime, Phase, Register,
-    windows::{Effect, dword},
+    windows::{Builtin, Effect, dword},
 };
 
 /// 提交给脚本的虚拟进程启动请求。

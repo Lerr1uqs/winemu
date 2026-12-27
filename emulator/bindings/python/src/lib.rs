@@ -135,6 +135,11 @@ impl PyRuntime {
         self.0.add_dll_directory(&path).map_err(project)
     }
 
+    /// 从已验证的本地系统目录启用真实 Windows 堆。
+    fn enable_native_heap(&mut self, path: PathBuf) -> PyResult<()> {
+        self.0.enable_native_heap(&path).map_err(project)
+    }
+
     /// 注册 API-set 合约映射。
     fn api_set(&mut self, contract: &str, host: &str) -> PyResult<()> {
         self.0.api_set(contract, host).map_err(project)
@@ -236,6 +241,16 @@ impl PyRuntime {
                     GuestEvent::ProviderStatus { name, value } => {
                         ("provider_status", None, Some(name), Some(value))
                     }
+                    GuestEvent::Syscall {
+                        address,
+                        service,
+                        status,
+                    } => (
+                        "syscall",
+                        Some(address),
+                        Some(service.to_owned()),
+                        Some(u64::from(status)),
+                    ),
                     GuestEvent::Breakpoint(address) => ("breakpoint", Some(address), None, None),
                     GuestEvent::Interceptor { address, entering } => (
                         if entering {
@@ -290,13 +305,13 @@ impl PyRuntime {
 
     /// 分配用户缓冲区。
     fn allocate(&mut self, size: u64, protection: u32) -> PyResult<u64> {
-        let protection = Protection::try_from(protection).map_err(project)?;
+        let protection = Protection::try_from(protection).map_err(|error| project(error.into()))?;
         self.0.allocate(size, protection).map_err(project)
     }
 
     /// 修改 guest 缓冲区权限并返回旧权限。
     fn protect(&mut self, address: u64, size: u64, protection: u32) -> PyResult<u32> {
-        let protection = Protection::try_from(protection).map_err(project)?;
+        let protection = Protection::try_from(protection).map_err(|error| project(error.into()))?;
         self.0
             .protect(address, size, protection)
             .map(|old| old as u32)

@@ -1,9 +1,10 @@
 """用 Clang 和 LLD 从 C 源码构建 Windows x64 验收 PE，无需 Windows SDK。"""
 
-import argparse
 import os
 from pathlib import Path
 import subprocess
+
+import click
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
@@ -24,7 +25,7 @@ def build(output: Path) -> None:
     for name in ("kernel32", "advapi32", "shim", "ntdll", "ole32", "oleaut32"):
         run(dlltool, "-m", "i386:x86-64", "-d", str(FIXTURES / f"{name}.def"), "-l", f"{name}.lib")
 
-    for name in ("leaf", "bridge", "dynamic", "tls_fixture", "main", "native_system", "commands", "com_server", "wmi", "init_once"):
+    for name in ("leaf", "bridge", "dynamic", "tls_fixture", "main", "native_system", "native_heap", "commands", "com_server", "wmi", "init_once"):
         run(
             clang, "--target=x86_64-pc-windows-msvc", "-O2", "-ffreestanding",
             "-fno-stack-protector", "-c", str(FIXTURES / f"{name}.c"), "-o", f"{name}.obj",
@@ -42,6 +43,8 @@ def build(output: Path) -> None:
         "/out:main.exe", "main.obj", "bridge.lib", "tls_fixture.lib", "kernel32.lib", "advapi32.lib", "shim.lib")
     run(link, "/nologo", "/nodefaultlib", "/subsystem:console", "/entry:entry",
         "/out:native_system.exe", "native_system.obj", "ntdll.lib")
+    run(link, "/nologo", "/nodefaultlib", "/subsystem:console", "/entry:entry",
+        "/out:native_heap.exe", "native_heap.obj", "kernel32.lib")
 
     run(link, "/nologo", "/nodefaultlib", "/subsystem:console", "/entry:entry",
         "/out:commands.exe", "commands.obj", "kernel32.lib")
@@ -53,7 +56,13 @@ def build(output: Path) -> None:
         "/out:init_once.exe", "init_once.obj", "kernel32.lib")
 
 
+@click.command(help=__doc__)
+@click.option("--output", type=click.Path(file_okay=False, path_type=Path), default=ROOT / "build" / "fixtures",
+              show_default=True, help="验收 PE 的输出目录")
+def main(output: Path) -> None:
+    """构建并保存 Windows x64 验收样本。"""
+    build(output)
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "build" / "fixtures")
-    build(parser.parse_args().output)
+    main()
