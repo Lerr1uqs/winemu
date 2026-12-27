@@ -63,6 +63,19 @@ struct Peb {
     process_heap: U64,
 }
 
+/// `RTL_USER_PROCESS_PARAMETERS` 的固定前缀，由堆引导写入新分配的零页。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct ProcessParametersHeader {
+    maximum_length: U32,
+    length: U32,
+    flags: U32,
+    debug_flags: U32,
+}
+
+// 设置后，进程参数里的指针字段使用 guest 虚拟地址。
+const RTL_USER_PROC_PARAMS_NORMALIZED: u32 = 0x0000_0001;
+
 /// 构造 Windows x64 TEB 的线程地址和身份。
 #[derive(Clone, Copy)]
 pub struct ThreadArgs {
@@ -86,7 +99,6 @@ pub struct Process;
 impl Process {
     pub const TLS_POINTER_OFFSET: u64 = core::mem::offset_of!(Teb, tls_pointer) as u64;
     pub const IMAGE_BASE: u64 = PEB_ADDRESS + core::mem::offset_of!(Peb, image_base) as u64;
-    pub const PARAMETERS: u64 = PEB_ADDRESS + core::mem::offset_of!(Peb, process_parameters) as u64;
     pub const PROCESS_HEAP: u64 = PEB_ADDRESS + core::mem::offset_of!(Peb, process_heap) as u64;
     /// 读取任意 guest 线程的 `LastErrorValue` 槽地址。
     #[must_use]
@@ -106,6 +118,24 @@ impl Process {
             process_heap: U64::ZERO,
         };
         memory.write_process(PEB_ADDRESS, peb.as_bytes())
+    }
+
+    /// 在已清零的 guest 缓冲区填入进程参数头，再发布 `PEB.ProcessParameters`。
+    pub fn install_parameters<M: ProcessMemory>(
+        memory: &mut M,
+        address: u64,
+        capacity: u32,
+        length: u32,
+    ) -> Result<(), M::Error> {
+        let parameters = ProcessParametersHeader {
+            maximum_length: capacity.into(),
+            length: length.into(),
+            flags: RTL_USER_PROC_PARAMS_NORMALIZED.into(),
+            debug_flags: U32::ZERO,
+        };
+        memory.write_process(address, parameters.as_bytes())?;
+        let field = PEB_ADDRESS + core::mem::offset_of!(Peb, process_parameters) as u64;
+        memory.write_process(field, &address.to_le_bytes())
     }
 
     /// 初始化指定线程的 TEB。
