@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2026-12-30 00:51:16+08:00", "changeId": "pe-delay-imports", "source": "sync", "title": "PE32+ 延迟导入", "content": "Windows x64 映像的 RVA 延迟导入在实际调用时绑定。装载器保留链接器生成的跳板，基址重定位同样作用于延迟 IAT。尚未调用的延迟依赖不进入启动依赖图。\n\n目标入口按名称或序号解析，支持现有 API-set 和导出转发机制。目标 DLL 在首次调用前执行进程初始化，成功绑定后的 IAT 直接指向已解析入口。", "historyId": "0784bc87e04647eaae98d38f05c7d6f9"}

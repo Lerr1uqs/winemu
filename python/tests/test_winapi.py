@@ -381,6 +381,31 @@ def test_native_integration_services(native_integration: tuple[Emulator, Path]) 
     assert emu.read(scratch + 280, 4) == pack("<I", 27)
 
 
+def test_native_wait_by_thread_id_returns_the_wakeup_status(
+    native_integration: tuple[Emulator, Path],
+) -> None:
+    """[TEST] 执行真实 ntdll thunk，检查线程唤醒、挂起之前的信号和超时。"""
+    emu, _ = native_integration
+    emu.take_events()
+    alert = emu.resolve("ntdll.dll", "NtAlertThreadByThreadId")
+    alert_ex = emu.resolve("ntdll.dll", "NtAlertThreadByThreadIdEx")
+    wait = emu.resolve("ntdll.dll", "NtWaitForAlertByThreadId")
+    thread = emu.call(emu.resolve("kernel32.dll", "GetCurrentThreadId"))
+    create = emu.resolve("kernel32.dll", "CreateThread")
+    assert emu.call(create, 0, 0, alert, thread, 0, 0)
+    assert emu.call(wait, 0, 0) == 0x101
+    deadline = emu.allocate(8)
+    emu.write(deadline, pack("<q", -20_000))
+    assert emu.call(alert_ex, thread, 0) == 0
+    assert emu.call(wait, 0, deadline) == 0x101
+    assert emu.call(wait, 0, deadline) == 0x102
+    events, dropped = emu.take_events()
+    assert dropped == 0
+    assert [event.value for event in events if event.name == "NtWaitForAlertByThreadId"] == [
+        0x101, 0x101, 0x102,
+    ]
+
+
 def test_guest_debug_control_and_unwind(native_integration: tuple[Emulator, Path]) -> None:
     """[TEST] 断点、单步、watchpoint 与访问异常使用同一个调试现场。"""
     emu, path = native_integration
@@ -447,6 +472,60 @@ def test_explicit_pe_base_relocates_without_extra_module(pe_images: Path) -> Non
     leaf = emu.load(pe_images / "leaf.dll", base=0x230000000)
     assert leaf.base == 0x230000000 and len(emu.modules) == 1
     assert emu.call(emu.resolve(leaf, 7), 9) == 16
+
+
+@pytest.mark.parametrize(
+    ("fixture", "resolver"),
+    [
+        ("delay_import.dll", "ResolveDelayLoadedAPI"),
+        ("delay_guest_helper.dll", "GetProcAddress"),
+    ],
+)
+def test_pe_delay_imports_bind_after_initialization(
+    pe_images: Path, fixture: str, resolver: str,
+) -> None:
+    """[TEST] 使用 LLD 的真实跳板，在重定位后验证按需装载和 IAT 缓存。"""
+    emu = Emulator(dll_dirs=[pe_images])
+    dll = emu.load(pe_images / fixture, base=0x230000000)
+    assert emu.call(emu.resolve(dll, "Ready")) == 7
+    assert {image.name for image in emu.modules} == {fixture}
+    emu.take_events()
+
+    named = emu.resolve(dll, "CallLazy")
+    assert emu.call(named, 9) == 10
+    assert emu.call(named, 16) == 17
+    assert {image.name for image in emu.modules} == {fixture, "delay_target.dll"}
+    forward = emu.resolve(dll, "CallForward")
+    assert emu.call(forward) == emu.call(forward) == 9
+    ordinal = emu.resolve(dll, "CallOrdinal")
+    assert emu.call(ordinal, 11) == 18
+    assert emu.call(ordinal, 12) == 19
+
+    events, dropped = emu.take_events()
+    assert dropped == 0
+    assert [event.name for event in events if event.kind == "dll_attached"] == [
+        "delay_target.dll", "dynamic.dll", "leaf.dll",
+    ]
+    assert sum(
+        event.kind == "api" and event.name == f"kernel32.dll!{resolver}" for event in events
+    ) == 3
+
+
+@pytest.mark.parametrize("wrong_target", [False, True], ids=["missing-dll", "missing-symbol"])
+def test_pe_delay_imports_report_requested_symbol(
+    pe_images: Path, tmp_path: Path, wrong_target: bool,
+) -> None:
+    """[TEST] 仅首次调用缺失的延迟目标才报错，失败前不发布目标映像。"""
+    path = tmp_path / "delay_import.dll"
+    path.write_bytes((pe_images / path.name).read_bytes())
+    if wrong_target:
+        (tmp_path / "delay_target.dll").write_bytes((pe_images / "dynamic.dll").read_bytes())
+    emu = Emulator()
+    dll = emu.load(path)
+    assert emu.call(emu.resolve(dll, "Ready")) == 7
+    with pytest.raises(WinEmuError, match=r"delay_import\.dll 延迟导入 delay_target\.dll!LazyValue"):
+        emu.call(emu.resolve(dll, "CallLazy"), 9)
+    assert [image.name for image in emu.modules] == ["delay_import.dll"]
 
 
 def test_fast_fail_exits_guest_with_original_reason() -> None:
@@ -793,6 +872,269 @@ def test_guest_self_process_access_and_read_permissions() -> None:
     assert emu.call(last_error) == 6
 
 
+def test_module_queries_share_the_loaded_image_and_guest_path(pe_images: Path) -> None:
+    """[TEST] 按映像内地址或名称查 HMODULE，并检查路径截断与缓冲区边界。"""
+    emu = Emulator(command_line=r'"C:\WinEmu Test\host.exe" --fixture')
+    leaf = emu.load(pe_images / "leaf.dll", base=0x230000000)
+    output = emu.allocate(512)
+    query = emu.resolve("kernel32.dll", "GetModuleHandleExA")
+    filename = emu.resolve("kernel32.dll", "GetModuleFileNameW")
+    error = emu.resolve("kernel32.dll", "GetLastError")
+    assert emu.call(query, 4, emu.resolve(leaf, 7), output) == 1
+    assert emu.read(output, 8) == pack("<Q", leaf.base)
+    emu.write(output + 64, b"LEAF\0")
+    assert emu.call(query, 2, output + 64, output) == 1
+    assert emu.read(output, 8) == pack("<Q", leaf.base)
+    assert emu.call(query, 4, leaf.base + leaf.size, output) == 0
+    assert emu.call(error) == 126
+    assert emu.read(output, 8) == bytes(8)
+    assert emu.call(query, 3, output + 64, output) == 0
+    assert emu.call(error) == 87
+
+    emu.write(output, b"\xa5" * 10)
+    assert emu.call(filename, leaf.base, output, 4) == 4
+    assert emu.call(error) == 122
+    assert emu.read(output, 10) == "C:\\\0".encode("utf-16le") + b"\xa5\xa5"
+    length = emu.call(filename, leaf.base, output, 256)
+    assert emu.read(output, 2 * (length + 1)).decode("utf-16le") == "C:\\winemu\\leaf.dll\0"
+    length = emu.call(filename, 0, output, 256)
+    assert emu.read(output, 2 * (length + 1)).decode("utf-16le") == "C:\\WinEmu Test\\host.exe\0"
+
+
+def test_guest_clock_uses_same_utc_for_filetime_and_calendar() -> None:
+    """[TEST] 三种时间查询共享确定性时钟，并按 Windows SYSTEMTIME 回写字段。"""
+    emu = Emulator()
+    output = emu.allocate(64)
+    local_time = emu.resolve("kernel32.dll", "GetLocalTime")
+    utc_time = emu.resolve("kernel32.dll", "GetSystemTime")
+    filetime = emu.resolve("kernel32.dll", "GetSystemTimeAsFileTime")
+    sleep = emu.resolve("kernel32.dll", "Sleep")
+    emu.call(local_time, output)
+    assert unpack("<8H", emu.read(output, 16)) == (2020, 1, 3, 1, 0, 0, 0, 0)
+    elapsed = (31 + 28) * 86_400_000 + 3_723_456
+    emu.call(sleep, elapsed // 2)
+    emu.call(sleep, elapsed - elapsed // 2)
+    emu.call(utc_time, output)
+    assert unpack("<8H", emu.read(output, 16)) == (2020, 2, 6, 29, 1, 2, 3, 456)
+    emu.call(local_time, output + 16)
+    assert emu.read(output, 16) == emu.read(output + 16, 16)
+    emu.call(filetime, output)
+    assert unpack("<Q", emu.read(output, 8)) == (132_223_104_000_000_000 + elapsed * 10_000,)
+    assert emu.call(emu.resolve("kernel32.dll", "GetTickCount")) == elapsed & 0xFFFFFFFF
+    assert emu.call(emu.resolve("kernel32.dll", "QueryPerformanceCounter"), output) == 1
+    assert unpack("<Q", emu.read(output, 8)) == (elapsed * 10_000,)
+
+
+def test_virtual_heap_size_and_realloc_preserve_requested_bytes() -> None:
+    """[TEST] CRT 可查询实际申请长度，失败的原址扩容保留旧块和内容。"""
+    emu = Emulator()
+    heap = emu.call(emu.resolve("kernel32.dll", "GetProcessHeap"))
+    new = emu.resolve("kernel32.dll", "HeapAlloc")
+    resize = emu.resolve("kernel32.dll", "HeapReAlloc")
+    size = emu.resolve("kernel32.dll", "HeapSize")
+    free = emu.resolve("kernel32.dll", "HeapFree")
+    block = emu.call(new, heap, 0, 11)
+    emu.write(block, b"fixturedata")
+    assert emu.call(size, heap, 0, block) == 11
+    assert emu.call(resize, heap, 0x10, block, 5000) == 0
+    assert emu.read(block, 11) == b"fixturedata"
+    assert emu.call(resize, heap, 0, block, 7) == block
+    grown = emu.call(resize, heap, 8, block, 4097)
+    assert grown and grown != block
+    assert emu.read(grown, 11) == b"fixture" + bytes(4)
+    assert emu.call(size, heap, 0, grown) == 4097
+    assert emu.call(size, heap, 0, block) == (1 << 64) - 1
+    assert emu.call(free, heap, 0, grown) == 1
+    assert emu.call(size, heap, 0, grown) == (1 << 64) - 1
+
+
+def test_shell_paths_and_utf8_conversion_share_the_guest_file_view() -> None:
+    """[TEST] 特殊目录、路径拼接和多字节转换共享虚拟路径与 WCHAR 长度语义。"""
+    emu = Emulator(environment={"PROGRAMDATA": "C:\\ProgramData\\目录"})
+    space = emu.allocate(4096)
+    wide, suffix = space + 264, space + 800
+    error = emu.resolve("kernel32.dll", "GetLastError")
+    folder = emu.resolve("shell32.dll", "SHGetSpecialFolderPathA")
+    directory = emu.resolve("shlwapi.dll", "PathIsDirectoryA")
+    append = emu.resolve("shlwapi.dll", "PathAppendW")
+    convert = emu.resolve("kernel32.dll", "MultiByteToWideChar")
+    path = "C:\\ProgramData\\目录"
+    assert emu.call(folder, 0, space, 0x23, 0) == 0
+    assert emu.call(folder, 0, space, 0x23, 1) == 1
+    assert emu.call(directory, space) == 1
+    length = emu.call(convert, 0, 9, space, 0xFFFFFFFF, 0, 0)
+    assert length == len(path) + 1
+    assert emu.call(convert, 0, 9, space, 0xFFFFFFFF, wide, length - 1) == 0
+    assert emu.call(error) == 122
+    assert emu.call(convert, 0, 9, space, 0xFFFFFFFF, wide, length) == length
+    emu.write(suffix, "case.ini\0".encode("utf-16le"))
+    assert emu.call(append, wide, suffix) == 1
+    expected = (path + "\\case.ini\0").encode("utf-16le")
+    assert emu.read(wide, len(expected)) == expected
+
+
+def test_profile_reads_mounted_ini_and_preserves_win32_buffer_contracts() -> None:
+    """[TEST] INI 查询读虚拟 Windows 目录，并区分默认值、枚举和截断。"""
+    emu = Emulator()
+    emu.mount_file(r"C:\Windows\fixture.ini", b"[General]\r\nCount=0x2a\r\nName='test name'\r\n")
+    block = emu.allocate(4096)
+    section, key, path, default, output = (block + 32 * index for index in range(5))
+    for address, text in (
+        (section, b"general\0"), (key, b"COUNT\0"), (path, b"fixture.ini\0"), (default, b"fallback  \0"),
+    ):
+        emu.write(address, text)
+    query = emu.resolve("kernel32.dll", "GetPrivateProfileStringA")
+    integer = emu.resolve("kernel32.dll", "GetPrivateProfileIntA")
+    error = emu.resolve("kernel32.dll", "GetLastError")
+    assert emu.call(integer, section, key, 8, path) == 42
+    assert emu.call(query, section, 0, default, output, 32, path) == 11
+    assert emu.read(output, 12) == b"Count\0Name\0\0"
+    assert emu.call(query, section, 0, default, output, 6, path) == 4
+    assert emu.read(output, 6) == b"Coun\0\0"
+    emu.write(key, b"name\0")
+    assert emu.call(query, section, key, default, output, 5, path) == 4
+    assert emu.read(output, 5) == b"test\0"
+    emu.write(path, b"absent.ini\0")
+    assert emu.call(query, section, key, default, output, 32, path) == 8
+    assert emu.read(output, 9) == b"fallback\0"
+    assert emu.call(error) == 2
+
+
+def test_named_mappings_share_backing_after_handles_close() -> None:
+    """[TEST] 独立视图共享写入，关闭句柄和解除视图有不同的生命周期。"""
+    emu = Emulator()
+    name = emu.allocate(64)
+    emu.write(name, b"Local\\WinEmuMapping\0")
+    emu.write(name + 32, b"WinEmuMapping\0")
+    kernel = "kernel32.dll"
+    create = emu.resolve(kernel, "CreateFileMappingA")
+    open_mapping = emu.resolve(kernel, "OpenFileMappingA")
+    map_view = emu.resolve(kernel, "MapViewOfFile")
+    unmap_view = emu.resolve(kernel, "UnmapViewOfFile")
+    close = emu.resolve(kernel, "CloseHandle")
+    error = emu.resolve(kernel, "GetLastError")
+
+    assert emu.call(open_mapping, 4, 0, name) == 0
+    assert emu.call(error) == 2
+    first = emu.call(create, (1 << 64) - 1, 0, 4, 0, 0x10008, name)
+    reader = emu.call(open_mapping, 4, 0, name + 32)
+    assert first and reader and first != reader
+    assert emu.call(map_view, reader, 2, 0, 0, 8) == 0
+    assert emu.call(error) == 5
+    view = emu.call(map_view, first, 6, 0, 0, 0)
+    tail = emu.call(map_view, reader, 4, 0, 0x10000, 8)
+    assert view and tail and view != tail
+    assert view % 0x10000 == tail % 0x10000 == 0
+    assert emu.read(tail, 8) == bytes(8)
+    assert emu.call(close, first) == emu.call(close, reader) == 1
+    emu.write(view + 0x10000, b"shared!!")
+    assert emu.read(tail, 8) == b"shared!!"
+    assert emu.call(unmap_view, view) == 1
+    assert emu.read(tail, 8) == b"shared!!"
+    assert emu.call(unmap_view, tail) == 1
+    assert emu.call(open_mapping, 4, 0, name) == 0
+    assert emu.call(error) == 2
+
+
+def test_named_event_wait_consumes_auto_reset_signal() -> None:
+    """[TEST] 工作线程唤醒等待者，同一命名事件的句柄共享信号。"""
+    emu = Emulator()
+    name = emu.allocate(64)
+    emu.write(name, b"Local\\WinEmuEvent\0")
+    emu.write(name + 32, "WinEmuEvent\0".encode("utf-16le"))
+    kernel = "kernel32.dll"
+    create = emu.resolve(kernel, "CreateEventA")
+    open_event = emu.resolve(kernel, "OpenEventW")
+    set_event = emu.resolve(kernel, "SetEvent")
+    wait = emu.resolve(kernel, "WaitForSingleObject")
+    create_thread = emu.resolve(kernel, "CreateThread")
+    close = emu.resolve(kernel, "CloseHandle")
+    last_error = emu.resolve(kernel, "GetLastError")
+
+    event = emu.call(create, 0, 0, 0, name)
+    reader = emu.call(open_event, 0x100000, 0, name + 32)
+    assert event and reader and event != reader
+    assert emu.call(set_event, reader) == 0
+    assert emu.call(last_error) == 5
+    assert emu.call(wait, reader, 0) == 258
+    thread = emu.call(create_thread, 0, 0, set_event, event, 0, 0)
+    assert thread
+    assert emu.call(wait, reader, 99) == 0
+    assert emu.call(wait, reader, 0) == 258
+    assert emu.call(close, reader) == emu.call(close, event) == 1
+    assert emu.call(open_event, 0x100000, 0, name + 32) == 0
+    assert emu.call(last_error) == 2
+
+
+def test_condition_variable_reacquires_critical_section_on_wake_and_timeout() -> None:
+    """[TEST] 另一个线程发信号时能继续执行，返回前复原临界区持有状态。"""
+    emu = Emulator()
+    critical = emu.allocate(128)
+    condition = critical + 64
+    kernel = "kernel32.dll"
+    enter = emu.resolve(kernel, "EnterCriticalSection")
+    leave = emu.resolve(kernel, "LeaveCriticalSection")
+    sleep = emu.resolve(kernel, "SleepConditionVariableCS")
+    wake = emu.resolve(kernel, "WakeConditionVariable")
+    create = emu.resolve(kernel, "CreateThread")
+    emu.call(emu.resolve(kernel, "InitializeCriticalSection"), critical)
+    emu.call(emu.resolve(kernel, "InitializeConditionVariable"), condition)
+    emu.call(enter, critical)
+    assert emu.call(create, 0, 0, wake, condition, 0, 0)
+    assert emu.call(sleep, condition, critical, 100) == 1
+    assert emu.call(sleep, condition, critical, 1) == 0
+    assert emu.call(emu.resolve(kernel, "GetLastError")) == 1460
+    assert emu.read(critical + 12, 4) == pack("<I", 1)
+    emu.call(leave, critical)
+
+
+def test_named_mutex_observes_abandonment_and_recursive_release() -> None:
+    """[TEST] 工作线程退出后交接互斥体，且同一线程可递归取得所有权。"""
+    emu = Emulator()
+    name = emu.allocate(64)
+    emu.write(name, b"WinEmuMutex\0")
+    kernel = "kernel32.dll"
+    create = emu.resolve(kernel, "CreateMutexA")
+    open_mutex = emu.resolve(kernel, "OpenMutexA")
+    wait = emu.resolve(kernel, "WaitForSingleObject")
+    release = emu.resolve(kernel, "ReleaseMutex")
+    thread = emu.resolve(kernel, "CreateThread")
+    first = emu.call(create, 0, 0, name)
+    other = emu.call(open_mutex, 0x1F0001, 0, name)
+    assert first and other and first != other
+    assert emu.call(emu.resolve(kernel, "CreateEventA"), 0, 0, 0, name) == 0
+    assert emu.call(emu.resolve(kernel, "GetLastError")) == 6
+    worker = emu.call(thread, 0, 0, wait, first, 0, 0)
+    assert worker and emu.call(wait, worker, 10) == 0
+    assert emu.call(wait, other, 0) == 0x80
+    assert emu.call(wait, first, 0) == 0
+    assert emu.call(release, first) == emu.call(release, other) == 1
+
+
+def test_timer_queue_runs_guest_callback_and_can_cancel_before_due() -> None:
+    """[TEST] 定时队列按虚拟时间执行回调，取消未到期回调后回收线程。"""
+    emu = Emulator()
+    kernel = "kernel32.dll"
+    create_timer = emu.resolve(kernel, "CreateTimerQueueTimer")
+    delete_timer = emu.resolve(kernel, "DeleteTimerQueueTimer")
+    wait = emu.resolve(kernel, "WaitForSingleObject")
+    signal = emu.resolve(kernel, "SetEvent")
+    timestamp = emu.resolve(kernel, "GetTickCount64")
+    queue = emu.call(emu.resolve(kernel, "CreateTimerQueue"))
+    event = emu.call(emu.resolve(kernel, "CreateEventA"), 0, 0, 0, 0)
+    output = emu.allocate(8)
+    assert emu.call(create_timer, output, queue, signal, event, 10, 0, 0) == 1
+    timer = unpack("<Q", emu.read(output, 8))[0]
+    start = emu.call(timestamp)
+    assert emu.call(wait, event, 30) == 0
+    assert emu.call(timestamp) - start >= 10
+    assert emu.call(delete_timer, queue, timer, 0xFFFFFFFFFFFFFFFF) == 1
+    assert emu.call(create_timer, output, queue, signal, event, 10, 0, 0) == 1
+    timer = unpack("<Q", emu.read(output, 8))[0]
+    assert emu.call(delete_timer, queue, timer, 0) == 1
+    assert emu.call(wait, event, 20) == 258
+
+
 def test_toolhelp_snapshot_freezes_guest_threads() -> None:
     """[TEST] 创建时刻的进程线程数、线程列表和独立快照游标可验证。"""
     emu = Emulator(command_line=r"C:\guest\snapshot.exe")
@@ -1009,6 +1351,18 @@ def test_virtual_volume_quota_matches_disk_space_query() -> None:
     assert space() == (7, 12, 7)
     emu.mount_file(r"D:\temp\asset.bin", b"abcdefgh")
     assert space() == (4, 12, 4)
+
+    # 盘符和 DOS 设备映射与配额使用同一份 guest 盘清单。
+    emu.write(memory + 96, b"D:\0")
+    drives = emu.resolve("kernel32.dll", "GetLogicalDrives")
+    drive_type = emu.resolve("kernel32.dll", "GetDriveTypeA")
+    device = emu.resolve("kernel32.dll", "QueryDosDeviceA")
+    assert emu.call(drives) == 0b1100
+    assert emu.call(drive_type, memory + 96) == 3
+    length = emu.call(device, memory + 96, memory + 128, 64)
+    assert emu.read(memory + 128, length) == b"\\Device\\HarddiskVolume4\0\0"
+    emu.write(memory + 96, b"Q:\0")
+    assert emu.call(drive_type, memory + 96) == 1
     with pytest.raises(ValueError, match="容量"):
         emu.mount_file(r"D:\next.bin", b"abcde")
     assert space() == (4, 12, 4)
@@ -1034,3 +1388,30 @@ def test_installation_directories_and_static_utc_metadata() -> None:
     assert timezone[:4] == bytes(4)
     assert timezone[4:68].decode("utf-16le").split("\0", 1)[0] == "Coordinated Universal Time"
     assert timezone[68:] == bytes(104)
+
+
+def test_full_path_and_account_name_follow_guest_configuration() -> None:
+    """[TEST] 路径文件名指针按 WCHAR 计算，用户名与电脑名保留各自的长度约定。"""
+    emu = Emulator(current_directory=r"D:\work", environment={"USERNAME": "虚拟用户"})
+    memory = emu.allocate(4096)
+    output, slot = memory + 256, memory + 512
+    full = emu.resolve("kernel32.dll", "GetFullPathNameW")
+    emu.write(memory, (r"..\目录\data.txt" + "\0").encode("utf-16le"))
+    expected = r"D:\目录\data.txt"
+    assert emu.call(full, memory, 0, 0, 0) == len(expected) + 1
+    assert emu.call(full, memory, 128, output, slot) == len(expected)
+    assert emu.read(output, (len(expected) + 1) * 2).decode("utf-16le") == expected + "\0"
+    (file_name,) = unpack("<Q", emu.read(slot, 8))
+    assert file_name == output + expected.index("data.txt") * 2
+
+    user = emu.resolve("advapi32.dll", "GetUserNameW")
+    computer = emu.resolve("kernel32.dll", "GetComputerNameA")
+    emu.write(slot, pack("<I", 128))
+    assert emu.call(user, output, slot) == 1
+    assert unpack("<I", emu.read(slot, 4)) == (5,)
+    assert emu.read(output, 10).decode("utf-16le") == "虚拟用户\0"
+    emu.write(slot, pack("<I", 128))
+    assert emu.call(computer, output, slot) == 1
+    assert unpack("<I", emu.read(slot, 4)) == (6,)
+    assert emu.read(output, 7) == b"WINEMU\0"
+    assert emu.call(emu.resolve("shell32.dll", 680)) == 0

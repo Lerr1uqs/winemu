@@ -146,7 +146,7 @@ impl GuestRuntime {
     }
 
     /// 获取虚拟进程的映像名。DLL-only 实例使用显式命令行描述其宿主程序。
-    fn main_image(&self) -> Result<String, Error> {
+    pub(crate) fn main_image(&self) -> Result<String, Error> {
         if let Some(main) = self
             .modules
             .main

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Win32 线程入口 | `emulator/guest-runtime/src/windows.rs`、`windows/builtin.rs` | 注册 `CreateThread` 等入口，读取 guest ABI 参数，准备新线程或将等待交给调度器。 |
 | `Scheduler` | `emulator/guest-runtime/src/scheduler.rs` | 以 TID 为键保存 `BTreeMap<u32, Thread>`，维护当前 TID、下一个候选 TID 和虚拟毫秒时钟。按线程号轮转。 |
-| `Thread`、`State` 和 `Wait` | `scheduler.rs` | `Thread` 保存状态、句柄是否打开、TEB 地址与栈顶。状态按需携带 `CpuState`、等待条件、INIT_ONCE 对象地址或退出码。`Wait` 保存可选的目标 TID 和截止时间。 |
+| `Thread`、`State` 和 `Wait` | `scheduler.rs` | `Thread` 保存状态、句柄是否打开、TEB 地址与栈顶。状态按需携带 `CpuState`、等待条件、同步对象地址或退出码。`Wait` 保存目标、截止时间与恢复方式。 |
 | 执行驱动和回调 | `emulator/guest-runtime/src/lib.rs`、`abi.rs`、`init_once.rs` | 派发 CPU 停点、构造调用帧，把线程创建、切换和退出写入事件。DLL 通知、嵌套调用和 Interceptor 的帧按 TID 保存。 |
 | Guest 布局与静态 TLS | `emulator/kernel/src/lib.rs`、`emulator/guest-runtime/src/tls.rs` | kernel 的 `Process::install_thread` 写 x64 TEB，包含栈界限、PID/TID 和 PEB 指针。runtime 为每个线程分配静态 TLS 并写入 TEB 中的 TLS 向量指针。 |
 | CPU 上下文 | `emulator/backends/unicorn/src/lib.rs` | `CpuState` 封装 Unicorn context。`snapshot` 保存寄存器、标志和段基址，`restore` 恢复它们，新线程通过 `fresh` 设置 GS 基址指向该线程的 TEB。 |
@@ -41,7 +41,8 @@ sequenceDiagram
 | --- | --- |
 | `CreateThread`、`ResumeThread` | 创建线程并返回句柄。带 `CREATE_SUSPENDED` 的线程由 `ResumeThread` 放入就绪状态。 |
 | `Sleep` | `Sleep(0)` 让出 CPU。正数进入虚拟时间等待，`INFINITE` 没有定时唤醒。 |
-| `WaitForSingleObject` | 对本实例线程句柄，已退出时立即成功。零超时只查询。阻塞时保存上下文，目标退出或到期后返回。 |
+| `WaitForSingleObject` | 支持线程句柄、事件和互斥体。满足时立即返回。阻塞时保存上下文，在等待对象就绪或到期后返回。 |
+| 临界区、条件变量、定时队列 | 临界区由持有线程释放，条件等待在返回前重新取得临界区。定时回调由到期的 guest worker 执行。 |
 | `ExitThread`、`GetExitCodeThread`、`CloseHandle` | 工作线程主动退出或从入口返回后执行退出流程。句柄可查询退出码，也可独立关闭。 |
 | `GetCurrentThreadId`、`GetTickCount64` | 读取当前调度线程的 TID 和调度器的虚拟时间。 |
 
@@ -58,15 +59,15 @@ stateDiagram-v2
     Suspended --> Ready: ResumeThread
     Ready --> Running: 调度选中
     Running --> Ready: 时间片结束或 Sleep 0
-    Running --> Waiting: Sleep 或等待线程退出
+    Running --> Waiting: 等待对象或定时唤醒
     Waiting --> Running: 条件满足且被选中
-    Running --> Parked: INIT_ONCE 同步竞争
-    Parked --> Ready: 初始化对象完成或重置
+    Running --> Parked: INIT_ONCE 或临界区竞争
+    Parked --> Ready: 同步对象状态变更
     Running --> Inactive: 主线程调用返回
     Running --> Exited: 工作线程退出并完成通知
 ```
 
-`Scheduler::select` 从当前 TID 后开始查找，末尾回绕。`Ready` 可直接选中，`Waiting` 要等目标退出或虚拟截止时间到达。等待满足后直接由 `Waiting` 进入 `Running`。`Parked` 等待 INIT_ONCE 对象，由完成或重置对象的线程唤醒。
+`Scheduler::select` 从当前 TID 后开始查找，末尾回绕。`Ready` 可直接选中，`Waiting` 等待对象信号、目标线程退出或虚拟截止时间到达。等待满足后直接进入 `Running`。`Parked` 由完成 INIT_ONCE 或释放临界区的线程唤醒。
 
 有就绪或等待中的同伴线程时，执行驱动给 Unicorn 设置 1,000 条指令的时间片。耗尽时间片时虚拟时钟推进 1 毫秒，当前线程让出执行机会。没有可运行线程时，调度器跳到最近的等待截止时间。也没有截止时间时，返回死锁错误。
 

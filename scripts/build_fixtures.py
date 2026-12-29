@@ -29,6 +29,7 @@ def build(output: Path) -> None:
         "leaf",
         "bridge",
         "dynamic",
+        "delay_target",
         "tls_fixture",
         "main",
         "native_system",
@@ -52,6 +53,17 @@ def build(output: Path) -> None:
         f"/def:{FIXTURES / 'bridge.def'}", "/out:bridge.dll", "bridge.obj", "leaf.lib", "kernel32.lib")
     run(link, "/nologo", "/nodefaultlib", "/dll", "/entry:DllMain", "/base:0x190000000",
         "/out:dynamic.dll", "dynamic.obj")
+    run(link, "/nologo", "/nodefaultlib", "/dll", "/entry:DllMain",
+        f"/def:{FIXTURES / 'delay_target.def'}", "/out:delay_target.dll", "delay_target.obj")
+    for name, defines in (("delay_import", ()), ("delay_guest_helper", ("-DWINEMU_GUEST_DELAY_HELPER",))):
+        # 让链接器生成实际的延迟目录、IAT、跳板和基址重定位。
+        run(
+            clang, "--target=x86_64-pc-windows-msvc", "-O2", "-ffreestanding", "-fno-stack-protector",
+            *defines, "-c", str(FIXTURES / "delay_import.c"), "-o", f"{name}.obj",
+        )
+        run(link, "/nologo", "/nodefaultlib", "/dll", "/noentry",
+            "/delayload:delay_target.dll", "/delayload:LEAF.dll",
+            f"/out:{name}.dll", f"{name}.obj", "delay_target.lib", "leaf.lib", "kernel32.lib")
     run(link, "/nologo", "/nodefaultlib", "/dll", "/entry:DllMain", "/base:0x1a0000000",
         "/include:_tls_used", "/out:tls_fixture.dll", "tls_fixture.obj")
     run(link, "/nologo", "/nodefaultlib", "/subsystem:console", "/entry:entry",

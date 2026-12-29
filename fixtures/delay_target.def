@@ -1,0 +1,4 @@
+LIBRARY delay_target
+EXPORTS
+  LazyValue @1
+  LazyForward=dynamic.DynamicValue

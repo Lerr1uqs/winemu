@@ -9,6 +9,7 @@ pub mod syscall;
 pub mod system;
 
 use thiserror::Error;
+use winemu_pe::PAGE_SIZE;
 use zerocopy::{
     Immutable, IntoBytes,
     byteorder::little_endian::{U32, U64},
@@ -100,6 +101,8 @@ impl Process {
     pub const TLS_POINTER_OFFSET: u64 = core::mem::offset_of!(Teb, tls_pointer) as u64;
     pub const IMAGE_BASE: u64 = PEB_ADDRESS + core::mem::offset_of!(Peb, image_base) as u64;
     pub const PROCESS_HEAP: u64 = PEB_ADDRESS + core::mem::offset_of!(Peb, process_heap) as u64;
+    /// guest 的临界区超时，一小时的相对时间使用 NT 的 100 ns 单位。
+    pub const CRITICAL_SECTION_TIMEOUT: i64 = -36_000_000_000;
     /// 读取任意 guest 线程的 `LastErrorValue` 槽地址。
     #[must_use]
     pub fn last_error(teb: u64) -> u64 {
@@ -117,19 +120,25 @@ impl Process {
             subsystem_data: U64::ZERO,
             process_heap: U64::ZERO,
         };
-        memory.write_process(PEB_ADDRESS, peb.as_bytes())
+        memory.write_process(PEB_ADDRESS, peb.as_bytes())?;
+        // PEB 的后续字段中，原生 ntdll 从偏移 0xc0 读取临界区超时。
+        memory.write_process(
+            PEB_ADDRESS + 0xc0,
+            &Self::CRITICAL_SECTION_TIMEOUT.to_le_bytes(),
+        )
     }
 
     /// 在已清零的 guest 缓冲区填入进程参数头，再发布 `PEB.ProcessParameters`。
     pub fn install_parameters<M: ProcessMemory>(
         memory: &mut M,
         address: u64,
-        capacity: u32,
-        length: u32,
     ) -> Result<(), M::Error> {
+        // Windows x64 RTL_USER_PROCESS_PARAMETERS 的长度，固定头之后沿用清零的页。
+        const PROCESS_PARAMETERS_LENGTH: u32 = 0x448;
+        let capacity = u32::try_from(PAGE_SIZE).expect("guest 页大小能放入 ULONG");
         let parameters = ProcessParametersHeader {
             maximum_length: capacity.into(),
-            length: length.into(),
+            length: PROCESS_PARAMETERS_LENGTH.into(),
             flags: RTL_USER_PROC_PARAMS_NORMALIZED.into(),
             debug_flags: U32::ZERO,
         };

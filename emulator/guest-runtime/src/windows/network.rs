@@ -7,6 +7,39 @@ use zerocopy::{
     byteorder::little_endian::{U16, U32, U64},
 };
 
+use crate::{Error, GuestRuntime};
+
+impl GuestRuntime {
+    /// 处理同步 NCBENUM。虚拟回环设备没有绑定 NetBIOS LANA。
+    pub(super) fn netbios(&mut self) -> Result<u64, Error> {
+        const NCBENUM: u8 = 0x37;
+        const NRC_BUFLEN: u8 = 1;
+        const NRC_ILLCMD: u8 = 3;
+        const NRC_BADNCB: u64 = 0x23;
+        const LANA_ENUM_SIZE: usize = 256;
+        let address = self.win_arg(0)?;
+        if address == 0 {
+            return Ok(NRC_BADNCB);
+        }
+        // x64 NCB 的 buffer、length 与 cmd_cplt 位于偏移 8、16 和 65。
+        let mut header = [0; 18];
+        self.read(address, &mut header)?;
+        let length = u16::from_le_bytes([header[16], header[17]]);
+        let output = u64::from_le_bytes(header[8..16].try_into().expect("固定 NCB 字段"));
+        let result = if header[0] != NCBENUM {
+            NRC_ILLCMD
+        } else if output == 0 || usize::from(length) < LANA_ENUM_SIZE {
+            NRC_BUFLEN
+        } else {
+            self.write(output, &[0; LANA_ENUM_SIZE])?;
+            0
+        };
+        self.write(address + 1, &[result])?;
+        self.write(address + 65, &[result])?;
+        Ok(u64::from(result))
+    }
+}
+
 const LOOPBACK_INDEX: u32 = 1;
 const SOFTWARE_LOOPBACK: u32 = 24;
 const SKIP_UNICAST: u32 = 1;

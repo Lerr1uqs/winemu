@@ -3,6 +3,8 @@
 from struct import pack, unpack
 from uuid import UUID, uuid5
 
+import pytest
+
 from winemu import Emulator, EventLogEntry, Service
 
 
@@ -47,6 +49,18 @@ def test_event_log_seek_and_retry_preserve_reader_position() -> None:
     assert emu.call(read_log, first, 5, 0, output, 1024, count, needed) == 0
     assert emu.call(last_error) == 6
 
+    # ANSI 路径用相同记录和游标模型，但偏移取决于实际字符宽度。
+    emu.write(base, b"System\0")
+    ansi = emu.call(emu.resolve("advapi32.dll", "OpenEventLogA"), 0, base)
+    assert ansi
+    assert emu.call(emu.resolve("advapi32.dll", "ReadEventLogA"), ansi, 5, 0, output, 100, count, needed) == 1
+    assert _integer(emu, output + 8) == 1
+    string_offset = _integer(emu, output + 36)
+    assert emu.read(output + 56, 14) == b"WinEmu\0WINEMU\0"
+    assert emu.read(output + string_offset, 6) == b"start\0"
+    assert emu.call(read_log, ansi, 5, 0, output, 1024, count, needed) == 1
+    assert _integer(emu, output + 8) == 2
+
 
 def test_service_inventory_pages_and_returns_config_strings() -> None:
     """[TEST] SCM 管理器访问权限、跨页继续和单服务配置共享同一清单。"""
@@ -82,7 +96,69 @@ def test_service_inventory_pages_and_returns_config_strings() -> None:
     assert emu.call(query, service, output, required, needed) == 1
     pointer = _integer(emu, output + 16, 8)
     assert emu.read(pointer, 32).decode("utf-16-le").rstrip("\0") == r"C:\WinEmu\b.exe"
+    assert emu.call(emu.resolve("advapi32.dll", "QueryServiceStatus"), service, output) == 0
+    assert emu.call(emu.resolve("kernel32.dll", "GetLastError")) == 5
     assert emu.call(close, service) == 1
+
+    # ANSI 句柄仍使用已配置的同一条服务记录。
+    emu.write(base, b"BETA\0")
+    manager = emu.call(emu.resolve("advapi32.dll", "OpenSCManagerA"), 0, 0, 1)
+    service = emu.call(emu.resolve("advapi32.dll", "OpenServiceA"), manager, base, 4)
+    assert manager and service
+    assert emu.call(emu.resolve("advapi32.dll", "QueryServiceStatus"), service, output) == 1
+    assert unpack("<7I", emu.read(output, 28)) == (0x10, 4, 0, 0, 0, 0, 0)
+
+
+def test_crypto_context_checks_lifetime_and_writes_exact_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    """[TEST] 固定测试数据只用于核对随机数 API 的写入边界和上下文生命周期。"""
+    def random_fixture(size: int) -> bytes:
+        """给测试提供容易辨认的返回字节。"""
+        return b"\x3c" * size
+
+    monkeypatch.setattr("winemu.crypto_provider.token_bytes", random_fixture)
+    emu = Emulator()
+    base = emu.allocate(4096)
+    acquire = emu.resolve("advapi32.dll", "CryptAcquireContextW")
+    generate = emu.resolve("advapi32.dll", "CryptGenRandom")
+    release = emu.resolve("advapi32.dll", "CryptReleaseContext")
+    assert emu.call(acquire, base, 0, 0, 1, 0xF0000000) == 1
+    handle = _integer(emu, base, 8)
+    emu.write(base + 16, b"\xa5" * 9)
+    assert emu.call(generate, handle, 8, base + 16) == 1
+    assert emu.read(base + 16, 9) == b"\x3c" * 8 + b"\xa5"
+    assert emu.call(release, handle, 0) == 1
+    assert emu.call(generate, handle, 8, base + 16) == 0
+    assert emu.call(emu.resolve("kernel32.dll", "GetLastError")) == 6
+
+
+def test_wininet_reads_configured_http_response_and_reports_offline_endpoint() -> None:
+    """[TEST] WinINet 用真实请求句柄读取分段响应，并清理父会话下的子句柄。"""
+    emu = Emulator()
+    emu.configure_http_response("fixture.local", "/fixture", b"winemu", method="GET")
+    block = emu.allocate(4096)
+    for offset, data in ((0, b"fixture.local\0"), (32, b"/fixture\0"), (64, b"/missing\0")):
+        emu.write(block + offset, data)
+    library = "wininet.dll"
+    session = emu.call(emu.resolve(library, "InternetOpenA"), 0, 1, 0, 0, 0)
+    connection = emu.call(emu.resolve(library, "InternetConnectA"), session, block, 80, 0, 0, 3, 0, 0)
+    create = emu.resolve(library, "HttpOpenRequestA")
+    send = emu.resolve(library, "HttpSendRequestA")
+    read_file = emu.resolve(library, "InternetReadFile")
+    close = emu.resolve(library, "InternetCloseHandle")
+    request = emu.call(create, connection, 0, block + 32, 0, 0, 0, 0, 0)
+    assert session and connection and request
+    assert emu.call(send, request, 0, 0, 0, 0) == 1
+    for expected in (b"win", b"emu", b""):
+        assert emu.call(read_file, request, block + 128, 3, block + 256) == 1
+        assert _integer(emu, block + 256) == len(expected)
+        if expected:
+            assert emu.read(block + 128, len(expected)) == expected
+    missing = emu.call(create, connection, 0, block + 64, 0, 0, 0, 0, 0)
+    assert emu.call(send, missing, 0, 0, 0, 0) == 0
+    assert emu.call(emu.resolve("kernel32.dll", "GetLastError")) == 12029
+    assert emu.call(close, session) == 1
+    assert emu.call(read_file, request, block + 128, 3, block + 256) == 0
+    assert _integer(emu, block + 256) == 0
 
 
 def test_deterministic_guid_formats_native_layout() -> None:

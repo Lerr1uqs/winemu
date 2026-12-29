@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from importlib.metadata import version
 import re
 from struct import pack, unpack
 from typing import TYPE_CHECKING, TypeAlias
@@ -340,14 +339,23 @@ class WmiInventory:
         emu = self._emulator
         if classname == "win32_operatingsystem":
             directory = emu.resolve("kernel32.dll", "GetSystemDirectoryW")
+            get_version = emu.resolve("kernel32.dll", "GetVersionExW")
             size = context.call(directory, 0, 0)
-            scratch = emu.allocate(size * 2)
+            scratch = emu.allocate(max(size * 2, 276))
             try:
                 length = context.call(directory, scratch, size)
                 path = context.read(scratch, length * 2).decode("utf-16-le")
+                context.write(scratch, pack("<I", 276))
+                if not context.call(get_version, scratch):
+                    raise WinEmuError("无法查询 guest Windows 版本")
+                major, minor, build = unpack("<III", context.read(scratch + 4, 12))
             finally:
                 emu.free(scratch)
-            return {"caption": "WinEmu Windows x64 guest", "systemdirectory": path, "version": version("winemu")}
+            return {
+                "caption": "WinEmu Windows x64 guest",
+                "systemdirectory": path,
+                "version": f"{major}.{minor}.{build}",
+            }
         if classname == "win32_computersystem":
             scratch = emu.allocate(128)
             try:

@@ -1,0 +1,16 @@
+id: pe-delay-imports
+title: 支持 Windows x64 PE 延迟导入
+kind: feat
+priority: P2
+createdAt: '2026-12-30T00:39:56+08:00'
+updatedAt: '2026-12-30T00:51:25+08:00'
+affects:
+- type: capability
+  id: pe-delay-imports
+  change: create
+sync:
+  appliedAt: '2026-12-30T00:51:16+08:00'
+  deltaHashes:
+    capability/pe-delay-imports.md:
+      b7aaa8b661baa099b730350dfbf3e002116728be71941bb36d00fd728c707f76
+  historyId: 0784bc87e04647eaae98d38f05c7d6f9

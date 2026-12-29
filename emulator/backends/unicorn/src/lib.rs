@@ -1,8 +1,10 @@
 //! Unicorn x86-64 后端，负责机器状态和可恢复的执行停点。
 
 use std::{
+    cell::UnsafeCell,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    rc::Rc,
 };
 
 use thiserror::Error;
@@ -92,12 +94,25 @@ struct Trace {
     dropped: u64,
 }
 
+/// 一段归属单个 guest 的共享 backing，可同时映射到 Unicorn 的多个地址。
+#[derive(Clone)]
+pub struct SharedMemory(Rc<[UnsafeCell<u8>]>);
+
+impl SharedMemory {
+    /// 创建一段清零的共享存储。已映射的字节只通过 Unicorn 访问。
+    #[must_use]
+    pub fn zeroed(size: usize) -> Self {
+        Self((0..size).map(|_| UnsafeCell::new(0)).collect())
+    }
+}
+
 /// 独占的机器及其运行控制。
 pub struct Machine {
     uc: Unicorn<'static, Control>,
     initial: Context,
     watch_hook: Option<UcHookId>,
     next_watch: u64,
+    shared_views: BTreeMap<u64, (u64, SharedMemory)>,
 }
 
 impl Machine {
@@ -208,6 +223,7 @@ impl Machine {
             uc,
             initial,
             watch_hook: None,
+            shared_views: BTreeMap::new(),
             next_watch: 0,
         })
     }
@@ -368,12 +384,48 @@ impl Machine {
 
     /// 解除 guest 页映射。
     pub fn unmap(&mut self, address: u64, size: u64) -> Result<(), Error> {
-        Ok(self.uc.mem_unmap(address, size)?)
+        self.uc.mem_unmap(address, size)?;
+        if self
+            .shared_views
+            .get(&address)
+            .is_some_and(|view| view.0 == size)
+        {
+            self.shared_views.remove(&address);
+        }
+        Ok(())
     }
 
     /// 映射对齐的 guest 页。
     pub fn map(&mut self, address: u64, size: u64, permissions: Prot) -> Result<(), Error> {
         Ok(self.uc.mem_map(address, size, permissions)?)
+    }
+
+    /// 映射共享区间，Machine 将 backing 至少持有到完整视图解除映射。
+    #[allow(unsafe_code, reason = "Unicorn 共享映射边界")]
+    pub fn map_shared(
+        &mut self,
+        address: u64,
+        size: u64,
+        permissions: Prot,
+        backing: &SharedMemory,
+        offset: usize,
+    ) -> Result<(), Error> {
+        let count = usize::try_from(size).map_err(|_| uc_error::ARG)?;
+        if self.shared_views.contains_key(&address)
+            || count == 0
+            || count > backing.0.len().saturating_sub(offset)
+        {
+            return Err(uc_error::ARG.into());
+        }
+        let pointer = backing.0.as_ptr().wrapping_add(offset).cast_mut();
+        // 安全性：区间在连续 UnsafeCell 内，Machine 保留一份所有权且先销毁 Unicorn。
+        // Rc 限制于同一宿主线程，Rust 不为共享内容创建 u8 引用。
+        unsafe {
+            self.uc
+                .mem_map_ptr(address, size, permissions, pointer.cast())?
+        };
+        self.shared_views.insert(address, (size, backing.clone()));
+        Ok(())
     }
 
     /// 设置对齐的 guest 页权限。

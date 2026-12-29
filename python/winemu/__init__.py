@@ -13,12 +13,14 @@ from ._debug import DebugSession, DebugStop, GuestSnapshot, MemoryAccess, StackF
 from ._winemu import EventRecord, Instruction, Module, NativeRuntime, Stop, StopKind, WinEmuError
 from .certificates import Certificates
 from .com import ComServers, GuidProvider
+from .crypto_provider import CryptoProviders
 from .dxgi import DxgiInventory
 from .eventlog import EventLogEntry, EventLogs
 from .pointer_codec import install_native_pointer_codec
 from .services import Service, ServiceManager
 from .setupapi import SetupDevices
 from .tpm import TpmInventory
+from .wininet import WinInet
 from .wmi import WmiInventory
 
 PathArg: TypeAlias = str | PathLike[str]
@@ -269,6 +271,8 @@ class Emulator:
         # 原生堆先建立系统库状态，再让设备提供者注册跳板和分配 guest 对象。
         if native_heap_system32 is not None:
             self.enable_native_heap(native_heap_system32)
+        self._crypto = CryptoProviders(self)
+        self._wininet = WinInet(self)
         if inventory.wmi:
             self.enable_wmi_inventory()
         if inventory.tpm:
@@ -470,6 +474,12 @@ class Emulator:
     def configure_volume(self, name: str, capacity: int) -> None:
         """为虚拟盘设置容量和挂载配额。"""
         self._native.configure_volume(name, capacity)
+
+    def configure_http_response(
+        self, host: str, path: str, body: bytes, *, method: str = "GET", port: int = 80,
+    ) -> None:
+        """配置这个 guest 的 WinINet 请求可读取的 HTTP 响应字节。"""
+        self._wininet.configure(host, path, body, method=method, port=port)
 
     def configure_processes(self, processes: Iterable[VirtualProcess]) -> None:
         """在 guest 空闲时替换额外的虚拟进程及线程清单。"""

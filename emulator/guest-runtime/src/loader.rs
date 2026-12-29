@@ -8,7 +8,7 @@ use std::{
 
 use winemu_backend_unicorn::{Machine, Prot};
 use winemu_kernel::memory::MIN_USER_ADDRESS;
-use winemu_pe::{Export, Image, Symbol, page_align};
+use winemu_pe::{DelayImport, Export, Image, Symbol, page_align};
 
 use crate::{Error, TRAP_BASE, windows::ApiRegistry};
 
@@ -29,6 +29,7 @@ pub struct Module {
 struct LoadedImage {
     module: Module,
     exports: BTreeMap<Symbol, Export>,
+    delay_imports: BTreeMap<u32, DelayImport>,
     tls: Option<winemu_pe::Tls>,
     functions: Vec<winemu_pe::RuntimeFunction>,
 }
@@ -52,6 +53,23 @@ pub(crate) struct LoadImage<'a> {
     pub(crate) path: Option<PathBuf>,
     pub(crate) image: Image,
     pub(crate) base: Option<u64>,
+}
+
+/// 完成初始化后发布一个延迟导入的模块句柄和 IAT 入口。
+pub(crate) struct DelayBinding {
+    pub(crate) iat_slot: u64,
+    pub(crate) handle_slot: u64,
+    pub(crate) address: u64,
+    pub(crate) handle: u64,
+}
+
+impl DelayBinding {
+    /// 把加载结果写回原映像经过校验的地址。
+    pub(crate) fn apply(self, cpu: &mut Machine) -> Result<(), Error> {
+        cpu.write(self.handle_slot, &self.handle.to_le_bytes())?;
+        cpu.write(self.iat_slot, &self.address.to_le_bytes())?;
+        Ok(())
+    }
 }
 
 /// 规范化 Windows 模块名，保持符号名原始大小写。
@@ -153,6 +171,26 @@ impl Modules {
         self.images.get(name)?.tls.as_ref()
     }
 
+    /// 从装载时已校验的描述符和 IAT 槽找到唯一的延迟导入。
+    pub(crate) fn delay_import(
+        &self,
+        base: u64,
+        descriptor: u64,
+        slot: u64,
+    ) -> Option<(&Module, &DelayImport, &Symbol)> {
+        let image = self
+            .image_at(base)
+            .filter(|image| image.module.base == base)?;
+        let descriptor = u32::try_from(descriptor.checked_sub(base)?).ok()?;
+        let import = image.delay_imports.get(&descriptor)?;
+        let offset = slot.checked_sub(base + u64::from(import.iat))?;
+        if offset % 8 != 0 {
+            return None;
+        }
+        let symbol = import.symbols.get((offset / 8) as usize)?;
+        Some((&image.module, import, symbol))
+    }
+
     /// 解析已装载导出、模块间转发以及 Rust/Python API 跳板。
     pub(crate) fn resolve(
         &self,
@@ -179,11 +217,43 @@ impl Modules {
         plan.link()?;
         let mut order = Vec::new();
         plan.visit(&root, &mut BTreeSet::new(), &mut order);
+        self.publish(cpu, plan.images)?;
+        Ok((module, order))
+    }
+
+    /// 为运行时解析的入口发现目标 DLL、其转发目标及静态依赖。
+    pub(crate) fn load_export(
+        &mut self,
+        cpu: &mut Machine,
+        apis: &ApiRegistry,
+        paths: &[PathBuf],
+        importer: Option<&str>,
+        library: &str,
+        symbol: &Symbol,
+    ) -> Result<(u64, Vec<Module>), Error> {
+        let mut plan = LoadPlan::new(self, apis, paths);
+        let mut dependencies = BTreeSet::new();
+        let address = plan.resolve(library, symbol, &mut dependencies, true, importer)?;
+        plan.link()?;
+        let mut order = Vec::new();
+        let mut seen = BTreeSet::new();
+        for dependency in dependencies {
+            plan.visit(&dependency, &mut seen, &mut order);
+        }
+        self.publish(cpu, plan.images)?;
+        Ok((address, order))
+    }
+
+    /// 先写入并保护全部映像，再发布其模块与导出记录。
+    fn publish(
+        &mut self,
+        cpu: &mut Machine,
+        images: BTreeMap<String, PlannedImage>,
+    ) -> Result<(), Error> {
         // 发布前已完成 IAT 预检查。依赖图和映射顺序固定，循环依赖也可以互相绑定。
-        for planned in plan.images.values() {
+        for planned in images.values() {
             planned.map(cpu)?;
         }
-        let images = plan.images;
         for (name, planned) in images {
             log::info!(target: "winemu.native.loader", "mapped {name} at {:#x}", planned.module.base);
             if !planned.module.is_dll {
@@ -194,12 +264,13 @@ impl Modules {
                 LoadedImage {
                     module: planned.module,
                     exports: planned.image.exports,
+                    delay_imports: planned.image.delay_imports,
                     tls: planned.image.tls,
                     functions: planned.image.functions,
                 },
             );
         }
-        Ok((module, order))
+        Ok(())
     }
 }
 
@@ -388,12 +459,7 @@ impl<'a> LoadPlan<'a> {
                 let dirs = native_dir.as_ref().map_or(self.dirs, std::slice::from_ref);
                 if let Some(path) = find_dll(dirs, &name)? {
                     let bytes = read_pe(&path)?;
-                    let image = if native_dir.is_some() {
-                        Image::parse_system_library(&bytes)
-                    } else {
-                        Image::parse(&bytes)
-                    }
-                    .map_err(|source| Error::DependencyImage {
+                    let image = Image::parse(&bytes).map_err(|source| Error::DependencyImage {
                         path: path.clone(),
                         source,
                     })?;

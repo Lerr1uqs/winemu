@@ -20,6 +20,7 @@ const MEM_RELEASE: u32 = 0x8000;
 const MEM_TOP_DOWN: u32 = 0x10_0000;
 const MEM_FREE: u32 = 0x1_0000;
 const MEM_PRIVATE: u32 = 0x2_0000;
+const MEM_MAPPED: u32 = 0x4_0000;
 const MEM_IMAGE: u32 = 0x100_0000;
 const MEM_RESERVE_COMMIT: u32 = MEM_RESERVE | MEM_COMMIT;
 const CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
@@ -196,6 +197,8 @@ pub(super) fn query(
     };
     let kind = if region.image {
         MEM_IMAGE
+    } else if region.shared {
+        MEM_MAPPED
     } else if region.allocation.is_some() {
         MEM_PRIVATE
     } else {

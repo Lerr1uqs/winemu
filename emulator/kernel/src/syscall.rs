@@ -20,10 +20,13 @@ const INVALID_INFO_CLASS: u32 = 0xc000_0003;
 const INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
 const ACCESS_VIOLATION: u32 = 0xc000_0005;
 const INVALID_HANDLE: u32 = 0xc000_0008;
+const INVALID_CID: u32 = 0xc000_000b;
 const INVALID_PARAMETER: u32 = 0xc000_000d;
 const OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
 const OBJECT_PATH_NOT_FOUND: u32 = 0xc000_003a;
 const NO_YIELD_PERFORMED: u32 = 0x4000_0024;
+pub const STATUS_ALERTED: u32 = 0x101;
+const STATUS_TIMEOUT: u32 = 0x102;
 
 /// 由服务号选中的 Windows 原生系统服务。
 #[derive(Clone, Copy)]
@@ -46,11 +49,13 @@ enum NativeSystemService {
     Close,
     QueryCounter,
     Delay,
+    WaitForThreadAlert,
+    AlertThread(bool),
     Yield,
 }
 
 impl NativeSystemService {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 25] = [
         Self::Memory(memory::Operation::Allocate),
         Self::Memory(memory::Operation::AllocateEx),
         Self::Memory(memory::Operation::Free),
@@ -72,6 +77,9 @@ impl NativeSystemService {
         Self::Close,
         Self::QueryCounter,
         Self::Delay,
+        Self::WaitForThreadAlert,
+        Self::AlertThread(false),
+        Self::AlertThread(true),
         Self::Yield,
     ];
 
@@ -96,6 +104,9 @@ impl NativeSystemService {
             Self::Close => "NtClose",
             Self::QueryCounter => "NtQueryPerformanceCounter",
             Self::Delay => "NtDelayExecution",
+            Self::WaitForThreadAlert => "NtWaitForAlertByThreadId",
+            Self::AlertThread(false) => "NtAlertThreadByThreadId",
+            Self::AlertThread(true) => "NtAlertThreadByThreadIdEx",
             Self::Yield => "NtYieldExecution",
         }
     }
@@ -117,7 +128,14 @@ pub struct Environment<'a> {
     pub image_base: &'a dyn Fn(u64) -> Option<u64>,
     pub clock_ms: u64,
     pub has_ready_thread: bool,
-    pub close_thread: &'a mut dyn FnMut(u64) -> bool,
+    pub thread: &'a mut dyn FnMut(ThreadOperation) -> bool,
+}
+
+/// NT 服务借用 runtime 的线程句柄和按线程 ID 的信号状态。
+pub enum ThreadOperation {
+    Close(u64),
+    ConsumeAlert,
+    Alert(u32),
 }
 
 /// 恢复用户态寄存器后，runtime 负责应用的线程调度动作。
@@ -125,6 +143,7 @@ pub enum Action {
     Continue,
     Yield,
     WaitUntil(u64),
+    WaitForThreadAlert(Option<u64>),
 }
 
 /// 供 runtime 写入执行报告的分派结果。
@@ -224,7 +243,7 @@ impl SyscallTable {
                 if env.files.close(handle)
                     || env.processes.close(handle)
                     || env.registry.close_native(handle)
-                    || (env.close_thread)(handle)
+                    || (env.thread)(ThreadOperation::Close(handle))
                 {
                     0
                 } else {
@@ -236,6 +255,32 @@ impl SyscallTable {
                 let (status, wait) = time::delay(&call, env.clock_ms)?;
                 action = wait;
                 status
+            }
+            NativeSystemService::WaitForThreadAlert => {
+                let timeout = call.argument(1)?;
+                let deadline = if timeout == 0 {
+                    Ok(None)
+                } else {
+                    time::deadline(&call, timeout, env.clock_ms)?.map(Some)
+                };
+                match deadline {
+                    Err(status) => status,
+                    Ok(_) if (env.thread)(ThreadOperation::ConsumeAlert) => STATUS_ALERTED,
+                    Ok(Some(deadline)) if deadline <= env.clock_ms => STATUS_TIMEOUT,
+                    Ok(deadline) => {
+                        action = Action::WaitForThreadAlert(deadline);
+                        0
+                    }
+                }
+            }
+            NativeSystemService::AlertThread(_) => {
+                // 单进程按 TID 交接信号。Ex 入口的锁提示不参与 guest 调度选择。
+                let thread = u32::try_from(call.argument(0)?).ok();
+                if thread.is_some_and(|id| (env.thread)(ThreadOperation::Alert(id))) {
+                    0
+                } else {
+                    INVALID_CID
+                }
             }
             NativeSystemService::Yield if env.has_ready_thread => {
                 action = Action::Yield;

@@ -68,7 +68,7 @@ uv run python scripts/build_fixtures.py
 uv run python cases/turing_sdk.py --occupy-with build/fixtures/leaf.dll --human
 ```
 
-此用例用 `TuringGuestFactory` 创建独立 guest，并在 Python 中补齐 SDK 启动所调用的 Win32 接口，包括环境块、UTF-8 转换、FLS 和临界区。时间查询由宿主时钟提供，Base64 转换由 `crypt32.dll` 的兼容入口提供。其余缺失导入若被实际调用会报告 DLL、符号和调用方。直接使用本机完整 System32 时，依赖 `kernel32.dll` 的延迟导入仍待支持。
+此用例用 `TuringGuestFactory` 创建独立 guest，并在 Python 中补齐 SDK 启动所调用的 Win32 接口，包括环境块、UTF-8 转换和 FLS。临界区与事件由 WinEmu 调度器处理。用例的 CRT 启动时间由宿主时钟提供，Base64 转换由 `crypt32.dll` 的兼容入口提供。其余缺失导入若被实际调用会报告 DLL、符号和调用方。
 
 在同一个脚本里可以逐项运行 DLL 注册的回调，检查实际触发的 Windows 接口。
 
@@ -84,6 +84,25 @@ uv run python cases/turing_sdk.py --items
 uv run python cases/turing_sdk.py --item 3014
 uv run python cases/turing_sdk.py --item 3014 -m
 ```
+
+### QM DLL
+
+```sh
+uv run python cases/self_testcase_qm.py
+uv run python cases/self_testcase_qm.py --native-heap --system32 /path/to/System32 \
+  --report build/reports/self-testcase-qm-native.json
+```
+
+`SelfTestcaseProjectQm.dll` 的 10 个导出分别在独立 guest 中调用。用例执行 `DllMain`，核对名称和序号导出，验证 `e` 与 PE 版本资源的版本信息，并用 `z` 释放 DLL 分配的缓冲区。`a/a1/a2` 返回后继续推进 1,000 毫秒 guest 时间，让它们启动的工作线程执行。用 `--export a` 仅运行指定导出，用 `--settle-ms` 调整后台观察时长。`--settle-ms 0` 只验证导出调用。
+
+要跨过首次周期定时回调，可用以下指令预算再运行一次。时间由 guest 调度器推进。
+
+```sh
+uv run python cases/self_testcase_qm.py --settle-ms 86411000 --budget 150000000 \
+  --report build/reports/self-testcase-qm-timers.json
+```
+
+默认报告 `build/reports/self-testcase-qm.json` 记录直接装载的映射和初始化停点，以及配置 guest 后各导出的实际 API、NT 服务返回码与动态装载失败。合成输入用于验收环境，业务输出需要对应的输入与参考结果。WinINet 使用 `configure_http_response` 配置的响应，未配置的目标会收到连接失败。
 
 ## Python 入口
 
@@ -197,10 +216,10 @@ uv run python cases/turing_sdk.py --items --system32 /path/to/System32 --report 
 ## 支持范围
 
 - PE32+ AMD64 用户态 EXE/DLL。支持基址冲突后的 DIR64 修正、静态导入的多 DLL 装载、导出转发、静态 TLS 和 DLL 初始化。默认从目标目录、`dll_dirs` 和 `system32` 查找 DLL。
-- Win32 API 首批实现覆盖进程身份、命令行、环境变量、模块句柄和动态装载、线程调度和等待、COM apartment 初始化、页分配、堆的基本分配、注册表、只读文件和标准输出。A 版字符串按 UTF-8 投影，W 版按 UTF-16LE 投影。
-- 线程在一个宿主线程内按指令时间片调度，使用独立的栈、TEB、LastError 和 TLS。当前支持线程句柄等待、`Sleep` 和有限超时。
+- Win32 API 覆盖进程身份、命令行、环境变量、模块查询和动态装载、COM apartment、页分配和进程堆、注册表、只读文件、INI、文件版本资源和标准输出。A 版字符串按 UTF-8 投影，W 版按 UTF-16LE 投影。页文件映射支持共享读写视图。
+- 线程在一个宿主线程内按指令时间片调度，使用独立的栈、TEB、LastError 和 TLS。等待支持线程句柄、事件、互斥体和临界区条件变量。定时队列在虚拟时钟到期后运行 guest 回调。
 - 静态加载遇到缺失导入会给出 DLL 和符号名。普通 DLL 可用 Python 补环境或从已配置的目录取得。真实系统库验收覆盖 `ntdll.dll!RtlCompareMemory` 和上述 Windows 堆路径。
-- 当前接入的 NT 服务见 [syscall 组件 spec](spec/specs/component/kernel-syscall/spec.md)。Guest 调试支持基于 x64 PE 元数据的栈回溯。SEH 的异常交付、通用延迟导入、PEB 模块链表和完整 GUI 仍待实现。系统 COM 服务当前覆盖进程内类和本地 WMI 清单。脚本调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。
+- 当前接入的 NT 服务见 [syscall 组件 spec](spec/specs/component/kernel-syscall/spec.md)。Guest 调试支持基于 x64 PE 元数据的栈回溯。Windows x64 PE 延迟导入在首次调用时绑定。SEH 的异常交付、PEB 模块链表和完整 GUI 仍待实现。系统 COM 服务当前覆盖进程内类和本地 WMI 清单。脚本调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。
 - 验收宿主为 Linux/WSL。Windows 和 macOS 宿主的发行构建与验证仍待完成。
 
 [设计说明](design.md) · [结构和执行流程](visualized/index.html)

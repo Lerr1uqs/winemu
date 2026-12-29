@@ -3,12 +3,13 @@
 use winemu_backend_unicorn::{Machine, Prot};
 
 use super::{ACCESS_VIOLATION, Action, Call, INVALID_PARAMETER};
-use crate::Error;
-
-// 从 1601 到 2020-01-01 的 100ns 刻度。
-const SYSTEM_TIME_EPOCH: u64 = 132_223_104_000_000_000;
-const COUNTER_FREQUENCY: u64 = 10_000_000;
-const TICKS_PER_MILLISECOND: u64 = COUNTER_FREQUENCY / 1000;
+use crate::{
+    Error,
+    system::{
+        GUEST_EPOCH_FILETIME, PERFORMANCE_FREQUENCY, TICKS_PER_MILLISECOND, file_time,
+        performance_counter,
+    },
+};
 
 /// 填充性能计数以及可选的计数频率。
 pub(super) fn counter(call: &mut Call<'_>, clock_ms: u64) -> Result<u32, Error> {
@@ -19,24 +20,19 @@ pub(super) fn counter(call: &mut Call<'_>, clock_ms: u64) -> Result<u32, Error> 
     {
         return Ok(ACCESS_VIOLATION);
     }
-    call.cpu.write(
-        value,
-        &clock_ms.saturating_mul(TICKS_PER_MILLISECOND).to_le_bytes(),
-    )?;
+    call.cpu
+        .write(value, &performance_counter(clock_ms).to_le_bytes())?;
     if frequency != 0 {
         call.cpu
-            .write(frequency, &COUNTER_FREQUENCY.to_le_bytes())?;
+            .write(frequency, &PERFORMANCE_FREQUENCY.to_le_bytes())?;
     }
     Ok(0)
 }
 
 /// 发布共享页的 InterruptTime 和 SystemTime，采用 KSYSTEM_TIME 的两个高位副本。
 pub(super) fn update_shared_page(cpu: &mut Machine, page: u64, clock_ms: u64) -> Result<(), Error> {
-    let ticks = clock_ms.saturating_mul(TICKS_PER_MILLISECOND);
-    for (offset, time) in [
-        (0x08, ticks),
-        (0x14, SYSTEM_TIME_EPOCH.saturating_add(ticks)),
-    ] {
+    let ticks = performance_counter(clock_ms);
+    for (offset, time) in [(0x08, ticks), (0x14, file_time(clock_ms))] {
         let mut bytes = [0; 12];
         let value = time.to_le_bytes();
         bytes[..8].copy_from_slice(&value);
@@ -51,20 +47,9 @@ pub(super) fn delay(call: &Call<'_>, now: u64) -> Result<(u32, Action), Error> {
     if call.argument(0)? & 0xff != 0 {
         return Ok((INVALID_PARAMETER, Action::Continue));
     }
-    let address = call.argument(1)?;
-    if !call.cpu.allows_access(address, 8, Prot::READ)? {
-        return Ok((ACCESS_VIOLATION, Action::Continue));
-    }
-    let mut bytes = [0; 8];
-    call.cpu.read(address, &mut bytes)?;
-    let ticks = i64::from_le_bytes(bytes);
-    let deadline = if ticks < 0 {
-        now.saturating_add(ticks.unsigned_abs().div_ceil(TICKS_PER_MILLISECOND))
-    } else {
-        ticks
-            .unsigned_abs()
-            .saturating_sub(SYSTEM_TIME_EPOCH)
-            .div_ceil(TICKS_PER_MILLISECOND)
+    let deadline = match deadline(call, call.argument(1)?, now)? {
+        Ok(deadline) => deadline,
+        Err(status) => return Ok((status, Action::Continue)),
     };
     Ok((
         0,
@@ -74,4 +59,23 @@ pub(super) fn delay(call: &Call<'_>, now: u64) -> Result<(u32, Action), Error> {
             Action::Continue
         },
     ))
+}
+
+/// 将共用的 NT LARGE_INTEGER 超时换成 guest 毫秒截止值。
+pub(super) fn deadline(call: &Call<'_>, address: u64, now: u64) -> Result<Result<u64, u32>, Error> {
+    if !call.cpu.allows_access(address, 8, Prot::READ)? {
+        return Ok(Err(ACCESS_VIOLATION));
+    }
+    let mut bytes = [0; 8];
+    call.cpu.read(address, &mut bytes)?;
+    let ticks = i64::from_le_bytes(bytes);
+    let deadline = if ticks < 0 {
+        now.saturating_add(ticks.unsigned_abs().div_ceil(TICKS_PER_MILLISECOND))
+    } else {
+        ticks
+            .unsigned_abs()
+            .saturating_sub(GUEST_EPOCH_FILETIME)
+            .div_ceil(TICKS_PER_MILLISECOND)
+    };
+    Ok(Ok(deadline))
 }

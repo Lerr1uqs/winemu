@@ -73,7 +73,6 @@ class _Win32Startup:
     def register(self) -> None:
         """按 SDK 的 Win32 导入名绑定启动与字符转换方法。"""
         hooks: tuple[tuple[str, ApiHook], ...] = (
-            ("LoadLibraryExW", self.load_library_ex),
             ("GetStartupInfoW", self.startup_info),
             ("GetEnvironmentStringsW", self.environment_block),
             ("FreeEnvironmentStringsW", self.free_environment_block),
@@ -86,12 +85,6 @@ class _Win32Startup:
         )
         for name, callback in hooks:
             self._emulator.hook_api("kernel32.dll", name)(callback)
-
-    def load_library_ex(self, ctx: CallContext) -> int:
-        """处理测试进程对虚拟系统库的搜索请求。"""
-        if ctx.arg(1) or ctx.arg(2) not in (0, 0x800):
-            raise ValueError("该用例只处理默认搜索和 LOAD_LIBRARY_SEARCH_SYSTEM32")
-        return ctx.call(self._emulator.resolve("kernel32.dll", "LoadLibraryW"), ctx.arg(0))
 
     @staticmethod
     def startup_info(ctx: CallContext) -> int:
@@ -176,28 +169,16 @@ class _Win32Startup:
 
 
 class _Win32Synchronization:
-    """为每个 guest 保存 SDK 所用的 FLS 槽和未命名事件状态。"""
+    """为每个 guest 保存 SDK 所用的 FLS 槽及 CRT 的列表初始化入口。"""
 
     def __init__(self) -> None:
-        """新 guest 的同步对象和线程私有数据从空状态开始。"""
+        """每个 guest 的 FLS 槽和线程私有值从空状态开始。"""
         self._fibers: dict[int, int] = {}
         self._fiber_values: dict[tuple[int, int], int] = {}
-        self._events: dict[int, bool] = {}
 
     def register(self, emulator: Emulator) -> None:
-        """登记临界区、FLS 和事件方法，并保留 FLS 的两种 DLL 入口。"""
-        hooks: tuple[tuple[str, ApiHook], ...] = (
-            ("InitializeSListHead", self.init_list),
-            ("InitializeCriticalSectionAndSpinCount", self.init_critical),
-            ("InitializeCriticalSectionEx", self.init_critical),
-            ("InitializeCriticalSection", self.initialize_default_critical),
-            ("DeleteCriticalSection", self.delete_critical),
-            ("EnterCriticalSection", self.enter_critical),
-            ("LeaveCriticalSection", self.leave_critical),
-        )
-        for name, callback in hooks:
-            emulator.hook_api("kernel32.dll", name)(callback)
-
+        """登记列表初始化和两种 DLL 的 FLS 入口。"""
+        emulator.hook_api("kernel32.dll", "InitializeSListHead")(self.init_list)
         fls_hooks: tuple[tuple[str, ApiHook], ...] = (
             ("FlsAlloc", self.fls_alloc),
             ("FlsGetValue", self.fls_get),
@@ -207,55 +188,10 @@ class _Win32Synchronization:
             for library in ("kernelbase.dll", "kernel32.dll"):
                 emulator.hook_api(library, name)(callback)
 
-        emulator.hook_api("kernel32.dll", "CreateEventW")(self.create_event)
-        emulator.hook_api("kernel32.dll", "SetEvent")(self.set_event)
-        emulator.hook_api("kernel32.dll", "ResetEvent")(self.reset_event)
-
     @staticmethod
     def init_list(ctx: CallContext) -> int:
         """构造空的 x64 SLIST_HEADER。"""
         ctx.write(ctx.arg(0), bytes(16))
-        return 0
-
-    @staticmethod
-    def init_critical(ctx: CallContext) -> int:
-        """构造该案例使用的 x64 RTL_CRITICAL_SECTION。"""
-        ctx.write(ctx.arg(0), struct.pack("<QiiQQQ", 0, -1, 0, 0, 0, ctx.arg(1)))
-        return 1
-
-    @staticmethod
-    def initialize_default_critical(ctx: CallContext) -> int:
-        """建立使用默认自旋计数的临界区。"""
-        ctx.write(ctx.arg(0), struct.pack("<QiiQQQ", 0, -1, 0, 0, 0, 0))
-        return 0
-
-    @staticmethod
-    def delete_critical(ctx: CallContext) -> int:
-        """销毁未被任何 guest 线程持有的临界区。"""
-        address = ctx.arg(0)
-        if ctx.read(address + 12, 4) != bytes(4):
-            raise WinEmuError(f"销毁了仍被持有的临界区，地址 {address:#x}")
-        ctx.write(address, bytes(40))
-        return 0
-
-    @staticmethod
-    def enter_critical(ctx: CallContext) -> int:
-        """为当前线程取得锁，并维护递归计数。"""
-        pointer = ctx.arg(0) + 8
-        count, depth, owner = struct.unpack("<iiQ", ctx.read(pointer, 16))
-        if depth and owner != ctx.thread:
-            raise RuntimeError(f"临界区发生竞争，地址 {ctx.arg(0):#x}")
-        ctx.write(pointer, struct.pack("<iiQ", count + 1, depth + 1, ctx.thread))
-        return 0
-
-    @staticmethod
-    def leave_critical(ctx: CallContext) -> int:
-        """释放当前线程持有的一层临界区。"""
-        pointer = ctx.arg(0) + 8
-        count, depth, owner = struct.unpack("<iiQ", ctx.read(pointer, 16))
-        if not depth or owner != ctx.thread:
-            raise RuntimeError(f"释放了未被当前线程持有的锁，地址 {ctx.arg(0):#x}")
-        ctx.write(pointer, struct.pack("<iiQ", count - 1, depth - 1, 0 if depth == 1 else owner))
         return 0
 
     def fls_alloc(self, ctx: CallContext) -> int:
@@ -279,31 +215,6 @@ class _Win32Synchronization:
         self._fiber_values[ctx.thread, index] = ctx.arg(1)
         return 1
 
-    def create_event(self, ctx: CallContext) -> int:
-        """创建该案例 CRT 使用的未命名事件。"""
-        if ctx.arg(0) or ctx.arg(3):
-            raise ValueError("该用例只提供未命名的默认安全属性事件")
-        handle = 0x71000000 + len(self._events)
-        self._events[handle] = bool(ctx.arg(2))
-        return handle
-
-    def _set_event_state(self, ctx: CallContext, signal: bool) -> int:
-        """按 guest 句柄更新对应的虚拟事件状态。"""
-        handle = ctx.arg(0)
-        if handle not in self._events:
-            ctx.last_error = 6
-            return 0
-        self._events[handle] = signal
-        return 1
-
-    def set_event(self, ctx: CallContext) -> int:
-        """将事件置为已发出信号。"""
-        return self._set_event_state(ctx, True)
-
-    def reset_event(self, ctx: CallContext) -> int:
-        """清除事件信号。"""
-        return self._set_event_state(ctx, False)
-
 
 class _TuringWin32:
     """组合 Turing 专用的启动、同步和缺失导入诊断。"""
@@ -314,11 +225,12 @@ class _TuringWin32:
         self._startup = _Win32Startup(emulator, dll_name)
         self._synchronization = _Win32Synchronization()
 
-    def register(self, imports: Iterable[Import]) -> None:
+    def register(self, imports: Iterable[Import], *, virtual_clock: bool) -> None:
         """在装载 SDK 之前绑定用例依赖的 Win32 入口。"""
         emu = self._emulator
-        emu.hook_api("kernel32.dll", "GetSystemTimeAsFileTime")(self.file_time)
-        emu.hook_api("kernel32.dll", "QueryPerformanceCounter")(self.perf_counter)
+        if not virtual_clock:
+            emu.hook_api("kernel32.dll", "GetSystemTimeAsFileTime")(self.file_time)
+            emu.hook_api("kernel32.dll", "QueryPerformanceCounter")(self.perf_counter)
         self._startup.register()
         self._synchronization.register(emu)
         emu.hook_api("crypt32.dll", "CryptBinaryToStringA")(self.binary_to_base64)
@@ -379,6 +291,7 @@ class TuringGuestFactory:
     system32: Path | None = None
     base: int | None = None
     native_heap: bool = False
+    virtual_clock: bool = False
 
     def create(self) -> tuple[Emulator, Module]:
         """准备进程环境并装载 SDK，调用方决定何时执行初始化。"""
@@ -417,5 +330,5 @@ class TuringGuestFactory:
         if self.system32 is not None and not self.native_heap:
             emu.enable_native_pointer_codec(self.system32 / "ntdll.dll")
 
-        _TuringWin32(emu, self.dll.name).register(self.imports)
+        _TuringWin32(emu, self.dll.name).register(self.imports, virtual_clock=self.virtual_clock)
         return emu, emu.load(self.dll, initialize=False, base=self.base)

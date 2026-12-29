@@ -24,7 +24,7 @@ use winemu_kernel::{
     PEB_ADDRESS, Process, ProcessMemory, TEB_ADDRESS, THREAD_ID, ThreadArgs,
     memory::Memory,
     registry,
-    syscall::{Action, Dispatch, Environment, SyscallTable},
+    syscall::{Action, Dispatch, Environment, SyscallTable, ThreadOperation},
 };
 use winemu_pe::{Image, PAGE_SIZE};
 
@@ -76,6 +76,13 @@ pub enum Error {
     DuplicateModule(String),
     #[error("无法解析 {library}!{symbol}，请提供 DLL 或注册 API")]
     MissingSymbol { library: String, symbol: Symbol },
+    #[error("{importer} 延迟导入 {library}!{symbol} 失败：{source}")]
+    DelayImport {
+        importer: String,
+        library: String,
+        symbol: Symbol,
+        source: Box<Error>,
+    },
     #[error("导出转发成环：{library}!{symbol}")]
     ForwardCycle { library: String, symbol: Symbol },
     #[error("映像无法使用基址 {0:#x}，且没有基址重定位目录")]
@@ -216,6 +223,7 @@ struct AttachBatch {
     stack_top: u64,
     rest: VecDeque<InitCall>,
     current: InitCall,
+    delay_binding: Option<loader::DelayBinding>,
 }
 
 struct InitCall {
@@ -263,10 +271,15 @@ pub struct GuestRuntime {
     registry: registry::Registry,
     apartments: windows::com::Apartments,
     files: winemu_kernel::files::Files,
+    sections: windows::sections::Sections,
     processes: winemu_kernel::processes::Processes,
     desktop: windows::ui::DesktopSession,
     local_allocations: BTreeSet<u64>,
+    heap_allocations: BTreeMap<u64, u64>,
     once_owners: BTreeMap<u64, u32>,
+    condition_waits: BTreeMap<u32, windows::sync::ConditionResume>,
+    timers: windows::timers::Timers,
+    pending_alert_waits: BTreeMap<u32, u64>,
     pending_command: Option<command::PendingCommand>,
     environment: BTreeMap<String, String>,
     environment_blocks: BTreeMap<u64, bool>,
@@ -310,10 +323,15 @@ impl GuestRuntime {
             registry: registry::Registry::default(),
             apartments: windows::com::Apartments::default(),
             files: winemu_kernel::files::Files::default(),
+            sections: windows::sections::Sections::default(),
             processes: winemu_kernel::processes::Processes::default(),
             desktop: windows::ui::DesktopSession::default(),
             local_allocations: BTreeSet::new(),
+            heap_allocations: BTreeMap::new(),
             once_owners: BTreeMap::new(),
+            condition_waits: BTreeMap::new(),
+            timers: windows::timers::Timers::default(),
+            pending_alert_waits: BTreeMap::new(),
             pending_command: None,
             environment: BTreeMap::new(),
             environment_blocks: BTreeMap::new(),
@@ -321,6 +339,9 @@ impl GuestRuntime {
             command_line_set: false,
         };
         Process::install(&mut runtime)?;
+        // CRT 工作者会直接读取 PEB.ProcessParameters，所有堆模式共享同一个进程参数块。
+        let parameters = runtime.allocate(PAGE_SIZE, Protection::ReadWrite)?;
+        Process::install_parameters(&mut runtime, parameters)?;
         Process::install_thread(
             &mut runtime,
             ThreadArgs {
@@ -405,10 +426,6 @@ impl GuestRuntime {
         if let Some(parent) = path.as_deref().and_then(Path::parent) {
             dirs.insert(0, parent.to_owned());
         }
-        let native = self
-            .apis
-            .native_directory(&loader::module_name(name))
-            .is_some();
         let (module, mut pending) = self.modules.load(
             &mut self.cpu,
             &self.apis,
@@ -416,27 +433,17 @@ impl GuestRuntime {
             loader::LoadImage {
                 name,
                 path,
-                image: if native {
-                    Image::parse_system_library(bytes)?
-                } else {
-                    Image::parse(bytes)?
-                },
+                image: Image::parse(bytes)?,
                 base,
             },
         )?;
         for dependency in pending.iter().filter(|dll| dll.base != module.base) {
             self.record(GuestEvent::ModuleLoaded(dependency.clone()));
         }
-        // 受支持的底层系统库在原生堆装配中按需引导，不参与普通应用 DLL 的初始化。
-        pending.retain(|dll| self.apis.native_directory(&dll.name).is_none());
         if !module.is_dll && self.modules.tls(&module.name).is_some() {
             pending.push(module.clone());
         }
-        for mapped in &pending {
-            if let Some(tls) = self.modules.tls(&mapped.name).cloned() {
-                self.add_module_tls(mapped, &tls)?;
-            }
-        }
+        self.prepare_notifications(&mut pending)?;
         self.record(GuestEvent::ModuleLoaded(module.clone()));
         if !module.is_dll {
             self.cpu
@@ -446,6 +453,18 @@ impl GuestRuntime {
             }
         }
         Ok((module, pending))
+    }
+
+    /// 为后续 DLL 初始化和 EXE TLS 回调安装每个线程需要的 TLS。
+    fn prepare_notifications(&mut self, pending: &mut Vec<Module>) -> Result<(), Error> {
+        // 原生堆使用的底层系统库由独立引导流程初始化。
+        pending.retain(|dll| self.apis.native_directory(&dll.name).is_none());
+        for mapped in pending {
+            if let Some(tls) = self.modules.tls(&mapped.name).cloned() {
+                self.add_module_tls(mapped, &tls)?;
+            }
+        }
+        Ok(())
     }
 
     /// 枚举目前装载的 PE 映像。
@@ -612,7 +631,9 @@ impl GuestRuntime {
 
     /// 释放由 allocate 或 `VirtualAlloc` 创建的完整分配。
     pub fn release(&mut self, address: u64) -> Result<(), Error> {
-        Ok(self.memory.release(&mut self.cpu, address)?)
+        self.memory.release(&mut self.cpu, address)?;
+        self.heap_allocations.remove(&address);
+        Ok(())
     }
 
     /// 从 guest 地址复制字节。
@@ -643,7 +664,7 @@ impl GuestRuntime {
         self.scheduler.start_main();
         self.phase = Phase::Running;
         let pending = std::mem::take(&mut self.pending_attach);
-        let result = self.begin_attach(&pending);
+        let result = self.begin_attach(&pending, None);
         if result.is_err() {
             self.phase = Phase::Exited;
         }
@@ -766,13 +787,17 @@ impl GuestRuntime {
                 image_base: &|address| self.modules.image_base(address),
                 clock_ms: self.scheduler.clock,
                 has_ready_thread: self.scheduler.can_yield(),
-                close_thread: &mut |handle| {
-                    if let Some(id) = self.scheduler.thread_from_handle(handle) {
-                        self.scheduler.close(id);
-                        true
-                    } else {
-                        false
+                thread: &mut |operation| match operation {
+                    ThreadOperation::Close(handle) => {
+                        if let Some(id) = self.scheduler.thread_from_handle(handle) {
+                            self.scheduler.close(id);
+                            true
+                        } else {
+                            false
+                        }
                     }
+                    ThreadOperation::ConsumeAlert => self.scheduler.consume_alert(),
+                    ThreadOperation::Alert(id) => self.scheduler.alert_thread(id),
                 },
             },
         )? {
@@ -781,6 +806,16 @@ impl GuestRuntime {
                 status,
                 action,
             } => {
+                if let Action::WaitForThreadAlert(deadline) = action {
+                    // 等待完成以后才能记录 syscall 的真实返回码。
+                    self.pending_alert_waits
+                        .insert(self.scheduler.current, address);
+                    return self.suspend(Some(scheduler::Wait {
+                        target: Some(scheduler::WaitTarget::ThreadAlert),
+                        deadline,
+                        resume: scheduler::WaitResume::Status,
+                    }));
+                }
                 log::debug!(target: "winemu.native.syscall", "{service} returned {status:#010x}");
                 self.record(GuestEvent::Syscall {
                     address,
@@ -793,8 +828,9 @@ impl GuestRuntime {
                     Action::WaitUntil(deadline) => self.suspend(Some(scheduler::Wait {
                         target: None,
                         deadline: Some(deadline),
-                        at_win32_entry: false,
+                        resume: scheduler::WaitResume::Continue,
                     }))?,
+                    Action::WaitForThreadAlert(_) => unreachable!("信号等待单独记录返回值"),
                 }
             }
             Dispatch::Unsupported { number } => {
@@ -817,7 +853,7 @@ impl GuestRuntime {
             let thread = self.scheduler.current;
             if self.thread_start.remove(&thread) {
                 let calls = self.notifications(&self.initialized, 2);
-                self.begin_notifications(calls)?;
+                self.begin_notifications(calls, None)?;
             }
             let quantum = if self.scheduler.has_peers() {
                 QUANTUM
@@ -1052,14 +1088,25 @@ impl GuestRuntime {
     }
 
     /// 执行装载或动态链接之后的 `DLL_PROCESS_ATTACH` 和 EXE TLS 回调。
-    fn begin_attach(&mut self, modules: &[Module]) -> Result<(), Error> {
+    fn begin_attach(
+        &mut self,
+        modules: &[Module],
+        delay_binding: Option<loader::DelayBinding>,
+    ) -> Result<(), Error> {
         let calls = self.notifications(modules, 1);
-        self.begin_notifications(calls)
+        self.begin_notifications(calls, delay_binding)
     }
 
     /// 暂存原上下文，在同一 guest 线程上运行真实的初始化和线程通知。
-    fn begin_notifications(&mut self, mut rest: VecDeque<InitCall>) -> Result<(), Error> {
+    fn begin_notifications(
+        &mut self,
+        mut rest: VecDeque<InitCall>,
+        delay_binding: Option<loader::DelayBinding>,
+    ) -> Result<(), Error> {
         let Some(current) = rest.pop_front() else {
+            if let Some(binding) = delay_binding {
+                binding.apply(&mut self.cpu)?;
+            }
             return Ok(());
         };
         let saved = self.cpu.snapshot()?;
@@ -1073,6 +1120,7 @@ impl GuestRuntime {
                 stack_top,
                 rest,
                 current,
+                delay_binding,
             });
         Ok(())
     }
@@ -1115,6 +1163,8 @@ impl GuestRuntime {
             self.frame_for_attach(&current, batch.stack_top)?;
             batch.current = current;
             self.attaching.entry(thread).or_default().push(batch);
+        } else if let Some(binding) = batch.delay_binding {
+            binding.apply(&mut self.cpu)?;
         }
         Ok(())
     }
@@ -1132,20 +1182,20 @@ impl GuestRuntime {
         self.thread_end.insert(id, code);
         self.cpu.set_reg(Register::RAX, u64::from(code))?;
         self.cpu.set_reg(Register::RIP, RETURN_ADDRESS)?;
-        self.begin_notifications(calls)
+        self.begin_notifications(calls, None)
     }
 
     /// 进入等待或让出 CPU，并记录实际切换。
     fn suspend(&mut self, wait: Option<scheduler::Wait>) -> Result<(), Error> {
         let from = self.scheduler.current;
         self.scheduler.suspend(&mut self.cpu, wait)?;
-        self.record_switch(from);
-        Ok(())
+        self.record_switch(from)
     }
 
     /// 记录 guest 线程退出并恢复下一条就绪线程。
     fn finish_thread(&mut self, code: u32) -> Result<(), Error> {
         let from = self.scheduler.current;
+        self.handle_timer_return(from)?;
         self.record(GuestEvent::ThreadExited { id: from, code });
         let (teb, stack_top) = self.scheduler.layout();
         self.scheduler.finish(&mut self.cpu, code)?;
@@ -1153,16 +1203,26 @@ impl GuestRuntime {
         self.release_thread_tls(from)?;
         self.cpu.unmap(teb, TEB_SIZE)?;
         self.cpu.unmap(stack_top - STACK_SIZE, STACK_SIZE)?;
-        self.record_switch(from);
-        Ok(())
+        self.record_switch(from)
     }
 
     /// 记录由时间片或同步 API 引发的实际线程切换。
-    fn record_switch(&mut self, from: u32) {
+    fn record_switch(&mut self, from: u32) -> Result<(), Error> {
         let to = self.scheduler.current;
         if from != to {
             self.record(GuestEvent::ThreadSwitched { from, to });
         }
+        if let Some(address) = self.pending_alert_waits.remove(&to) {
+            let status = windows::dword(self.cpu.reg(Register::RAX)?);
+            let service = "NtWaitForAlertByThreadId";
+            log::debug!(target: "winemu.native.syscall", "{service} returned {status:#010x}");
+            self.record(GuestEvent::Syscall {
+                address,
+                service,
+                status,
+            });
+        }
+        Ok(())
     }
 }
 

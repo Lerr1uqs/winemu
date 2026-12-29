@@ -108,6 +108,20 @@ impl Default for Files {
 }
 
 impl Files {
+    /// 取得 Win32 路径解析所用的当前 guest 目录。
+    #[must_use]
+    pub fn current_directory(&self) -> &str {
+        &self.directory
+    }
+
+    /// 取得挂载节点的只读数据，不建立文件句柄也不改变其他调用者的游标。
+    #[must_use]
+    pub fn contents(&self, path: &str) -> Option<&[u8]> {
+        self.nodes
+            .get(&self.path(path)?)
+            .map(|node| node.bytes.as_ref())
+    }
+
     /// 把 drive、分隔符、大小写和相对路径投影到统一的 guest 路径。
     fn path(&self, path: &str) -> Option<String> {
         if path.is_empty() || path.contains('\0') {
@@ -232,6 +246,38 @@ impl Files {
         }
         self.volumes.insert(drive, capacity);
         true
+    }
+
+    /// 汇总当前目录与已配置或挂载的盘符，A 对应掩码最低位。
+    #[must_use]
+    pub fn logical_drives(&self) -> u32 {
+        let bit = |drive: u8| 1 << (drive - b'A');
+        self.volumes
+            .keys()
+            .map(|drive| bit(u8::try_from(*drive).expect("虚拟盘符为 ASCII")))
+            .chain(self.directories.iter().map(|path| bit(path.as_bytes()[0])))
+            .fold(bit(self.directory.as_bytes()[0]), |mask, drive| {
+                mask | drive
+            })
+    }
+
+    /// 将 Win32 驱动器查询投影到相同的虚拟盘清单。
+    #[must_use]
+    pub fn drive_type(&self, root: Option<&str>) -> u64 {
+        let drive = match root {
+            None => self.directory.as_bytes()[0],
+            Some(root) => match *root.as_bytes() {
+                [letter, b':'] | [letter, b':', b'\\' | b'/'] if letter.is_ascii_alphabetic() => {
+                    letter.to_ascii_uppercase()
+                }
+                _ => return 1, // DRIVE_NO_ROOT_DIR
+            },
+        };
+        if self.logical_drives() & (1 << (drive - b'A')) != 0 {
+            3
+        } else {
+            1
+        }
     }
 
     /// 从当前挂载节点统计同一卷实际占用的字节。

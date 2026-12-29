@@ -5,6 +5,91 @@ use zerocopy::{
     byteorder::little_endian::{U16, U32, U64},
 };
 
+// FILETIME 从 1601-01-01 起计数，guest 的毫秒时钟从 2020-01-01 UTC 开始。
+pub(crate) const GUEST_EPOCH_FILETIME: u64 = 132_223_104_000_000_000;
+pub(crate) const TICKS_PER_MILLISECOND: u64 = 10_000;
+pub const PERFORMANCE_FREQUENCY: u64 = TICKS_PER_MILLISECOND * 1000;
+
+/// 读取固定频率的性能计数，与 guest 毫秒时钟同步推进。
+#[must_use]
+pub fn performance_counter(clock_ms: u64) -> u64 {
+    clock_ms.saturating_mul(TICKS_PER_MILLISECOND)
+}
+
+/// 把调度器毫秒转换成 Win32 和 NT 共用的绝对时间。
+#[must_use]
+pub fn file_time(clock_ms: u64) -> u64 {
+    GUEST_EPOCH_FILETIME.saturating_add(performance_counter(clock_ms))
+}
+
+/// Windows `SYSTEMTIME`，A/W 调用共享同一份 UTC guest 时钟。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+pub struct SystemTime {
+    year: U16,
+    month: U16,
+    day_of_week: U16,
+    day: U16,
+    hour: U16,
+    minute: U16,
+    second: U16,
+    millisecond: U16,
+}
+
+impl SystemTime {
+    /// 将同一个 FILETIME 按公历拆分成日历字段，1601-01-01 为周一。
+    #[must_use]
+    pub fn from_guest_clock(clock_ms: u64) -> Self {
+        const MILLIS_PER_DAY: u64 = 86_400_000;
+        const DAYS_PER_CYCLE: u64 = 146_097; // 公历每 400 年重复一次闰年分布。
+        let milliseconds = file_time(clock_ms) / TICKS_PER_MILLISECOND;
+        let days = milliseconds / MILLIS_PER_DAY;
+        let mut year = 1601 + 400 * (days / DAYS_PER_CYCLE);
+        let mut day = days % DAYS_PER_CYCLE;
+        let leap = |year: u64| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        loop {
+            let length = 365 + u64::from(leap(year));
+            if day < length {
+                break;
+            }
+            day -= length;
+            year += 1;
+        }
+        let mut month = 1;
+        for length in [
+            31,
+            28 + u64::from(leap(year)),
+            31,
+            30,
+            31,
+            30,
+            31,
+            31,
+            30,
+            31,
+            30,
+            31,
+        ] {
+            if day < length {
+                break;
+            }
+            day -= length;
+            month += 1;
+        }
+        let word = |value| U16::new(u16::try_from(value).expect("FILETIME 日历各字段小于 65536"));
+        Self {
+            year: word(year),
+            month: word(month),
+            day_of_week: word((days + 1) % 7),
+            day: word(day + 1),
+            hour: word(milliseconds / 3_600_000 % 24),
+            minute: word(milliseconds / 60_000 % 60),
+            second: word(milliseconds / 1_000 % 60),
+            millisecond: word(milliseconds % 1_000),
+        }
+    }
+}
+
 /// x64 `SYSTEM_INFO` 的内存表示。
 #[derive(Immutable, IntoBytes)]
 #[repr(C)]

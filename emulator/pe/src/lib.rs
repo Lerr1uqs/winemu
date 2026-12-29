@@ -1,10 +1,10 @@
 //! 解析并校验 Windows x64 PE 的装载信息。
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, ffi::CStr, fmt};
 
 use object::{
     LittleEndian as LE, Object, pe,
-    read::pe::{ExportTarget, ImageOptionalHeader, Import as PeImport, PeFile64},
+    read::pe::{ExportTarget, ImageOptionalHeader, Import as PeImport, PeFile64, ResourceNameOrId},
 };
 use thiserror::Error;
 
@@ -19,6 +19,48 @@ pub fn pdb_identity(bytes: &[u8]) -> Result<Option<([u8; 16], u32)>, Error> {
     Ok(PeFile64::parse(bytes)?
         .pdb_info()?
         .map(|info| (info.guid(), info.age())))
+}
+
+/// 从 PE32+ 的资源树取第一个 RT_VERSION，按资源表中的顺序选择语言。
+pub fn version_resource(bytes: &[u8]) -> Result<Option<&[u8]>, Error> {
+    let file = PeFile64::parse(bytes)?;
+    let sections = file.section_table();
+    let Some(resources) = file
+        .data_directories()
+        .resource_directory(bytes, &sections)?
+    else {
+        return Ok(None);
+    };
+    let root = resources.root()?;
+    let Some(version) = root
+        .entries
+        .iter()
+        .find(|entry| matches!(entry.name_or_id(), ResourceNameOrId::Id(pe::RT_VERSION)))
+    else {
+        return Ok(None);
+    };
+    let names = version
+        .data(resources)?
+        .table()
+        .ok_or(Error::Invalid("版本资源缺少名称目录"))?;
+    for entry in names.entries {
+        let languages = entry
+            .data(resources)?
+            .table()
+            .ok_or(Error::Invalid("版本资源缺少语言目录"))?;
+        if let Some(language) = languages.entries.first() {
+            let data = language
+                .data(resources)?
+                .data()
+                .ok_or(Error::Invalid("版本资源缺少数据"))?;
+            return sections
+                .pe_data_at(bytes, data.offset_to_data.get(LE))
+                .and_then(|content| content.get(..data.size.get(LE) as usize))
+                .map(Some)
+                .ok_or(Error::Invalid("版本资源数据超出节范围"));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Error)]
@@ -56,6 +98,15 @@ pub struct Import {
     pub library: String,
     pub symbol: Symbol,
     pub slot: u32,
+}
+
+/// 已校验的延迟导入描述符，函数序号对应连续的 IAT 槽。
+#[derive(Clone, Debug)]
+pub struct DelayImport {
+    pub library: String,
+    pub module_handle: u32,
+    pub iat: u32,
+    pub symbols: Vec<Symbol>,
 }
 
 /// 导出可以指向本映像，或者转发到另一个 DLL。
@@ -114,6 +165,7 @@ pub struct Image {
     pub entry: Option<u32>,
     pub is_dll: bool,
     pub imports: Vec<Import>,
+    pub delay_imports: BTreeMap<u32, DelayImport>,
     pub tls: Option<Tls>,
     pub exports: BTreeMap<Symbol, Export>,
     pub functions: Vec<RuntimeFunction>,
@@ -144,16 +196,6 @@ impl RuntimeFunction {
 impl Image {
     /// 解析可执行映像并检查节、重定位和 IAT 所引用的地址。
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        Self::parse_image(bytes, false)
-    }
-
-    /// 仅用于按需运行的系统库，延迟导入保留映像自带的 thunk。
-    pub fn parse_system_library(bytes: &[u8]) -> Result<Self, Error> {
-        Self::parse_image(bytes, true)
-    }
-
-    /// 共用映像边界检查，仅受信系统库允许保留延迟导入 thunk。
-    fn parse_image(bytes: &[u8], allow_delay_imports: bool) -> Result<Self, Error> {
         let file = PeFile64::parse(bytes)?;
         let nt = file.nt_headers();
         let flags = nt.file_header.characteristics.get(LE);
@@ -161,13 +203,6 @@ impl Image {
             || flags & pe::IMAGE_FILE_EXECUTABLE_IMAGE == 0
         {
             return Err(Error::Unsupported("仅支持 Windows x64 的可执行映像"));
-        }
-        if !allow_delay_imports
-            && file
-                .data_directory(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
-                .is_some()
-        {
-            return Err(Error::Unsupported("延迟导入"));
         }
         if file
             .data_directory(pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
@@ -255,12 +290,14 @@ impl Image {
             entry,
             is_dll: flags & pe::IMAGE_FILE_DLL != 0,
             imports: Vec::new(),
+            delay_imports: BTreeMap::new(),
             tls: None,
             exports: BTreeMap::new(),
             functions: Vec::new(),
             relocations: None,
         };
         image.read_tables(&file, bytes)?;
+        image.read_delay_imports(&file, bytes)?;
         image.read_tls(&file, bytes)?;
         if let Some(directory) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
             let rva = directory.virtual_address.get(LE);
@@ -301,7 +338,7 @@ impl Image {
             .ok_or(Error::Invalid("TLS VA 超出映像"))
     }
 
-    /// 在 TLS 模板和回调表中查找文件初始化的字节。
+    /// 查找指定 RVA 起始的文件初始化字节，数据范围止于所在节末尾。
     fn file_bytes(&self, rva: u32) -> Result<&[u8], Error> {
         if let Some(bytes) = self
             .headers
@@ -319,7 +356,83 @@ impl Image {
                     .get(offset..)
                     .filter(|bytes| !bytes.is_empty())
             })
-            .ok_or(Error::Invalid("TLS 数据未由文件初始化"))
+            .ok_or(Error::Invalid("RVA 对应的数据未由文件初始化"))
+    }
+
+    /// 保存延迟导入元数据，普通链接时保留映像内原始的延迟 IAT。
+    fn read_delay_imports(&mut self, file: &PeFile64<'_>, bytes: &[u8]) -> Result<(), Error> {
+        let Some(directory) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT) else {
+            return Ok(());
+        };
+        let data = directory.data(bytes, &file.section_table())?;
+        let descriptors = object::pod::slice_from_all_bytes::<pe::ImageDelayloadDescriptor>(data)
+            .map_err(|()| Error::Invalid("延迟导入目录长度"))?;
+        let mut rva = directory.virtual_address.get(LE);
+        for descriptor in descriptors {
+            if descriptor.is_null() {
+                return Ok(());
+            }
+            // PE32+ 使用 dlattrRva，所有地址字段相对于当前映像基址。
+            if descriptor.attributes.get(LE) != 1 {
+                return Err(Error::Unsupported("非 RVA 格式的延迟导入描述符"));
+            }
+            let name = self.file_bytes(descriptor.dll_name_rva.get(LE))?;
+            let library = CStr::from_bytes_until_nul(name)
+                .map_err(|_| Error::Invalid("延迟导入 DLL 名缺少终止符"))?
+                .to_str()?;
+            let module_handle = descriptor.module_handle_rva.get(LE);
+            let iat = descriptor.import_address_table_rva.get(LE);
+            let lookup = descriptor.import_name_table_rva.get(LE);
+            if library.is_empty()
+                || module_handle == 0
+                || !self.contains(module_handle, 8)
+                || iat == 0
+                || lookup == 0
+            {
+                return Err(Error::Invalid("延迟导入描述符缺少有效的名称或槽位"));
+            }
+
+            let mut symbols = Vec::new();
+            let lookup = self.file_bytes(lookup)?;
+            for entry in lookup.chunks_exact(8) {
+                let value = u64::from_le_bytes(entry.try_into().expect("PE32+ 地址宽度"));
+                if value == 0 {
+                    break;
+                }
+                let symbol = if value & pe::IMAGE_ORDINAL_FLAG64 != 0 {
+                    Symbol::Ordinal(value as u16)
+                } else {
+                    let name_rva = u32::try_from(value)
+                        .map_err(|_| Error::Invalid("延迟导入函数名 RVA 超出范围"))?;
+                    let name = self
+                        .file_bytes(name_rva)?
+                        .get(2..)
+                        .ok_or(Error::Invalid("延迟导入函数名缺少 hint"))?;
+                    Symbol::Name(
+                        CStr::from_bytes_until_nul(name)
+                            .map_err(|_| Error::Invalid("延迟导入函数名缺少终止符"))?
+                            .to_str()?
+                            .into(),
+                    )
+                };
+                symbols.push(symbol);
+            }
+            let width = ((symbols.len() + 1) * 8) as u32;
+            if width as usize > lookup.len() || !self.contains(iat, width) {
+                return Err(Error::Invalid("延迟导入表未终止或 IAT 槽超出已装载区域"));
+            }
+            self.delay_imports.insert(
+                rva,
+                DelayImport {
+                    library: library.into(),
+                    module_handle,
+                    iat,
+                    symbols,
+                },
+            );
+            rva += size_of::<pe::ImageDelayloadDescriptor>() as u32;
+        }
+        Err(Error::Invalid("延迟导入目录缺少终止项"))
     }
 
     /// 读取 TLS 模板、_`tls_index` 地址和回调数组。

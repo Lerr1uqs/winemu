@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import partial
 from struct import Struct, pack, unpack
 from typing import TYPE_CHECKING
 
-from ._abi import read_wide, wide_z
+from ._abi import read_ansi, read_wide, wide_z
 
 if TYPE_CHECKING:
     from . import CallContext, Emulator
@@ -56,7 +57,10 @@ class ServiceManager:
         self._next = 0x62000000
         for name, hook in {
             "OpenSCManagerW": self._open_manager,
+            "OpenSCManagerA": partial(self._open_manager, wide=False),
             "OpenServiceW": self._open,
+            "OpenServiceA": partial(self._open, wide=False),
+            "QueryServiceStatus": self._status,
             "QueryServiceConfigW": self._query,
             "EnumServicesStatusExW": self._enumerate,
             "CloseServiceHandle": self._close,
@@ -80,10 +84,11 @@ class ServiceManager:
         self._handles[value] = handle
         return value
 
-    def _open_manager(self, context: CallContext) -> int:
+    def _open_manager(self, context: CallContext, *, wide: bool = True) -> int:
         """连接本地服务数据库并授予查询类权限。"""
-        machine = read_wide(context, context.arg(0)).casefold()
-        name = read_wide(context, context.arg(1)).casefold()
+        read_name = read_wide if wide else read_ansi
+        machine = read_name(context, context.arg(0)).casefold()
+        name = read_name(context, context.arg(1)).casefold()
         access = context.arg(2) & 0xFFFFFFFF
         if machine not in ("", ".", "winemu", r"\\winemu"):
             context.last_error = 53
@@ -96,7 +101,7 @@ class ServiceManager:
             return 0
         return self._insert(_Handle(access | 1))
 
-    def _open(self, context: CallContext) -> int:
+    def _open(self, context: CallContext, *, wide: bool = True) -> int:
         """按名称获得服务查询句柄。"""
         manager = self._handles.get(context.arg(0))
         if manager is None or manager.service is not None:
@@ -106,12 +111,30 @@ class ServiceManager:
         if access & ~0x00020005:
             context.last_error = 5
             return 0
-        name = read_wide(context, context.arg(1))
+        read_name = read_wide if wide else read_ansi
+        name = read_name(context, context.arg(1))
         service = self._services.get(name.casefold())
         if service is None:
             context.last_error = 1060
             return 0
         return self._insert(_Handle(access, service))
+
+    def _status(self, context: CallContext) -> int:
+        """按 SERVICE_QUERY_STATUS 权限回写七个 DWORD 的服务状态。"""
+        opened = self._handles.get(context.arg(0))
+        output = context.arg(1)
+        if opened is None or opened.service is None:
+            context.last_error = 6
+            return 0
+        if not opened.access & 4:
+            context.last_error = 5
+            return 0
+        if not output:
+            context.last_error = 87
+            return 0
+        service = opened.service
+        context.write(output, pack("<7I", service.service_type, 4 if service.running else 1, 0, 0, 0, 0, 0))
+        return 1
 
     def _query(self, context: CallContext) -> int:
         """回写 x64 QUERY_SERVICE_CONFIGW 和同一缓冲区内的字符串。"""

@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2026-12-30 00:51:16+08:00", "changeId": "pe-delay-imports", "source": "sync", "title": "延迟解析失败", "content": "系统解析入口遇到缺失的 DLL 或符号时报告导入方和目标入口。链接器自带 helper 仍可处理其 `LoadLibrary` 或 `GetProcAddress` 失败。系统失败回调和实 DLL 卸载属于独立能力。", "historyId": "0784bc87e04647eaae98d38f05c7d6f9"}

@@ -69,7 +69,7 @@ impl GuestRuntime {
                     return Err(Error::Deadlock);
                 }
                 self.scheduler.park(&mut self.cpu, address)?;
-                self.record_switch(from);
+                self.record_switch(from)?;
                 return Ok(Effect::Continue);
             }
             _ => {

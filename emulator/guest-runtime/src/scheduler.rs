@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use winemu_backend_unicorn::{CpuState, Machine};
-use winemu_kernel::{TEB_ADDRESS, THREAD_ID};
+use winemu_backend_unicorn::{CpuState, Machine, Register};
+use winemu_kernel::{TEB_ADDRESS, THREAD_ID, syscall::STATUS_ALERTED};
 
-use crate::{Error, STACK_TOP, abi};
+use crate::{Error, STACK_TOP, abi, windows::objects::Objects};
 
 pub(crate) const QUANTUM: u64 = 1_000;
 pub(crate) const WAIT_TIMEOUT: u64 = 258;
@@ -23,14 +23,42 @@ enum State {
 /// 等待目标与虚拟毫秒截止时间。
 #[derive(Clone, Copy)]
 pub(crate) struct Wait {
-    pub(crate) target: Option<u32>,
+    pub(crate) target: Option<WaitTarget>,
     pub(crate) deadline: Option<u64>,
-    pub(crate) at_win32_entry: bool,
+    pub(crate) resume: WaitResume,
+}
+
+/// 一个同步等待的目标，已发出的信号会记在等待者上直到线程恢复。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitTarget {
+    Thread(u32),
+    Object(u64),
+    Condition(u64),
+    Signaled(u64),
+    ThreadAlert,
+    Alerted,
+}
+
+/// 计时器、Win32 ABI 和需要在原地址继续的等待使用各自的恢复方式。
+#[derive(Clone, Copy)]
+pub(crate) enum WaitResume {
+    Continue,
+    Win32Return,
+    Win32Success,
+    Status,
+}
+
+/// 一个 worker 的初次调度条件。
+pub(crate) enum WorkerStart {
+    Ready,
+    Suspended,
+    At(u64),
 }
 
 struct Thread {
     state: State,
     handle_open: bool,
+    alert_pending: bool,
     teb: u64,
     stack_top: u64,
 }
@@ -40,6 +68,7 @@ pub(crate) struct Scheduler {
     pub(crate) current: u32,
     next: u32,
     pub(crate) clock: u64,
+    pub(crate) objects: Objects,
 }
 
 impl Scheduler {
@@ -57,6 +86,7 @@ impl Scheduler {
         let main = Thread {
             state: State::Inactive,
             handle_open: false,
+            alert_pending: false,
             teb: TEB_ADDRESS,
             stack_top: STACK_TOP,
         };
@@ -65,6 +95,7 @@ impl Scheduler {
             current: THREAD_ID,
             next: THREAD_ID + 1,
             clock: 0,
+            objects: Objects::default(),
         }
     }
 
@@ -105,18 +136,26 @@ impl Scheduler {
         teb: u64,
         stack_top: u64,
         body: CpuState,
-        suspended: bool,
+        start: WorkerStart,
     ) {
-        let state = if suspended {
-            State::Suspended(body)
-        } else {
-            State::Ready(body)
+        let state = match start {
+            WorkerStart::Ready => State::Ready(body),
+            WorkerStart::Suspended => State::Suspended(body),
+            WorkerStart::At(deadline) => State::Waiting(
+                body,
+                Wait {
+                    target: None,
+                    deadline: Some(deadline),
+                    resume: WaitResume::Continue,
+                },
+            ),
         };
         self.threads.insert(
             id,
             Thread {
                 state,
                 handle_open: true,
+                alert_pending: false,
                 teb,
                 stack_top,
             },
@@ -182,6 +221,12 @@ impl Scheduler {
         self.threads.get_mut(&id).expect("已验证的句柄").handle_open = false;
     }
 
+    /// 取消尚未开始的定时 worker，返回应解除映射的线程布局。
+    pub(crate) fn discard_worker(&mut self, id: u32) -> (u64, u64) {
+        let worker = self.threads.remove(&id).expect("已登记的定时线程");
+        (worker.teb, worker.stack_top)
+    }
+
     /// 恢复 `CREATE_SUSPENDED` 创建的线程，返回之前的挂起计数。
     pub(crate) fn resume_thread(&mut self, id: u32) -> u64 {
         let thread = self.threads.get_mut(&id).expect("已验证的句柄");
@@ -226,15 +271,91 @@ impl Scheduler {
         }
     }
 
+    /// 手动复位事件释放全部现有等待者，自动复位事件释放一位或保留信号。
+    pub(crate) fn signal_event(&mut self, id: u64, manual: bool) {
+        if let Some(thread) = self.signal_waiters(WaitTarget::Object(id), manual, 0) {
+            if !manual {
+                self.objects.take(id, thread);
+            }
+        }
+    }
+
+    /// 唤醒一个等待者并当场把互斥体交给它，保留 Windows 的遗弃返回值。
+    pub(crate) fn transfer_mutex(&mut self, id: u64, abandoned: bool) {
+        let status = if abandoned { 0x80 } else { 0 };
+        if let Some(thread) = self.signal_waiters(WaitTarget::Object(id), false, status) {
+            self.objects.take(id, thread);
+        }
+    }
+
+    /// 标记一位或全部等待者已收到信号，保留结果直到它们恢复。
+    pub(crate) fn signal_waiters(
+        &mut self,
+        target: WaitTarget,
+        all: bool,
+        value: u64,
+    ) -> Option<u32> {
+        let mut signaled = None;
+        for (&id, thread) in &mut self.threads {
+            if let State::Waiting(_, wait) = &mut thread.state {
+                if wait.target == Some(target) && wait.deadline.is_none_or(|time| time > self.clock)
+                {
+                    wait.target = Some(WaitTarget::Signaled(value));
+                    signaled.get_or_insert(id);
+                    if !all {
+                        break;
+                    }
+                }
+            }
+        }
+        signaled
+    }
+
+    /// 唤醒同一 guest 的线程，或把信号保留给它下一次按线程 ID 等待。
+    pub(crate) fn alert_thread(&mut self, id: u32) -> bool {
+        let Some(thread) = self.threads.get_mut(&id) else {
+            return false;
+        };
+        match &mut thread.state {
+            State::Exited(_) => return false,
+            State::Waiting(_, wait)
+                if wait.target == Some(WaitTarget::ThreadAlert)
+                    && wait.deadline.is_none_or(|time| time > self.clock) =>
+            {
+                wait.target = Some(WaitTarget::Alerted);
+            }
+            _ => thread.alert_pending = true,
+        }
+        true
+    }
+
+    /// 消耗当前线程在进入等待之前收到的信号。
+    pub(crate) fn consume_alert(&mut self) -> bool {
+        let thread = self.threads.get_mut(&self.current).expect("当前线程");
+        std::mem::take(&mut thread.alert_pending)
+    }
+
     /// 标记工作线程退出并唤醒可继续执行的线程。
     pub(crate) fn finish(&mut self, cpu: &mut Machine, code: u32) -> Result<(), Error> {
         self.threads.get_mut(&self.current).expect("当前线程").state = State::Exited(code);
+        for mutex in self.objects.abandon(self.current) {
+            self.transfer_mutex(mutex, true);
+        }
         self.select(cpu)
     }
 
     /// 根据完成目标或虚拟时钟，判断当前等待是否可以结束。
     fn wait_result(&self, wait: Wait) -> Option<u64> {
-        if wait.target.is_some_and(|id| self.exit_code(id).is_some()) {
+        if wait.target == Some(WaitTarget::Alerted) {
+            return Some(u64::from(STATUS_ALERTED));
+        }
+        if let Some(WaitTarget::Signaled(value)) = wait.target {
+            return Some(value);
+        }
+        if match wait.target {
+            Some(WaitTarget::Thread(id)) => self.exit_code(id).is_some(),
+            _ => false,
+        } {
             Some(0)
         } else if wait.deadline.is_some_and(|time| time <= self.clock) {
             Some(if wait.target.is_some() {
@@ -281,14 +402,17 @@ impl Scheduler {
             State::Ready(context) => (context, None),
             State::Waiting(context, wait) => (
                 context,
-                self.wait_result(wait).filter(|_| wait.at_win32_entry),
+                self.wait_result(wait).map(|value| (wait.resume, value)),
             ),
             _ => unreachable!("只选择就绪或等待已结束的线程"),
         };
         self.current = next;
         cpu.restore(&context)?;
-        if let Some(value) = result {
-            abi::return_to_caller(cpu, value)?;
+        match result {
+            Some((WaitResume::Win32Return, value)) => abi::return_to_caller(cpu, value)?,
+            Some((WaitResume::Win32Success, _)) => abi::return_to_caller(cpu, 1)?,
+            Some((WaitResume::Status, value)) => cpu.set_reg(Register::RAX, value)?,
+            _ => {}
         }
         Ok(())
     }

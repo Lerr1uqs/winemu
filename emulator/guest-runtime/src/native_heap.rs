@@ -3,11 +3,9 @@
 use std::path::Path;
 
 use winemu_kernel::{Process, syscall::SyscallTable};
-use winemu_pe::{PAGE_SIZE, Symbol};
+use winemu_pe::Symbol;
 
-use crate::{
-    DEFAULT_BUDGET, Error, Event, GuestRuntime, Phase, Protection, loader, windows::dword,
-};
+use crate::{DEFAULT_BUDGET, Error, Event, GuestRuntime, Phase, loader, windows::dword};
 
 const HEAP_GROWABLE: u64 = 2;
 // RVA 来自对应微软公开 PDB 的 RtlInitializeHeapManager，和 PE CodeView 身份一起使用。
@@ -17,8 +15,8 @@ const HEAP_MANAGER_PDB: [u8; 16] = [
 const HEAP_MANAGER_RVA: u64 = 0x0011_9378;
 // 当前 PDB 身份下，LdrpInitializeProcess 在 RtlFls 路径使用的空链表头。
 const FLS_LIST_HEAD_RVA: u64 = 0x001c_de78;
-// 同一版 ntdll 的 RtlCreateProcessParametersEx 使用 0x448 字节的 x64 固定结构。
-const PROCESS_PARAMETERS_LENGTH: u32 = 0x448;
+// 当前 PDB 身份下，ntdll 的进程引导从 PEB 初始化全局 RtlpTimeout。
+const RTL_TIMEOUT_RVA: u64 = 0x001d_2810;
 
 impl GuestRuntime {
     /// 从同一份 System32 链接原生堆所需的库，执行 `RtlCreateHeap` 并发布进程堆句柄。
@@ -70,14 +68,14 @@ impl GuestRuntime {
             .modules
             .handle("ntdll.dll")
             .ok_or(Error::Input("原生堆依赖的 ntdll.dll 未映射"))?;
-        // 堆引导只准备进程参数头，其余字段（包括包依赖）沿用新页的零值。
-        let capacity = u32::try_from(PAGE_SIZE).expect("guest 页大小能放入 ULONG");
-        let parameters = self.allocate(u64::from(capacity), Protection::ReadWrite)?;
-        Process::install_parameters(self, parameters, capacity, PROCESS_PARAMETERS_LENGTH)?;
         // 初始化宿主未运行的 Windows 进程引导字段，随后由真实 ntdll 管理 FLS。
         let fls_list = ntdll_base + FLS_LIST_HEAD_RVA;
         self.cpu
             .write(fls_list, &[fls_list.to_le_bytes(); 2].concat())?;
+        self.cpu.write(
+            ntdll_base + RTL_TIMEOUT_RVA,
+            &Process::CRITICAL_SECTION_TIMEOUT.to_le_bytes(),
+        )?;
         let status = self.call_heap_initializer(ntdll_base + HEAP_MANAGER_RVA, &[0])?;
         // Windows 的 NT_SUCCESS 按有符号 32 位 NTSTATUS 判断，非负值包含成功和信息状态。
         let ntstatus = i32::from_ne_bytes(dword(status).to_ne_bytes());

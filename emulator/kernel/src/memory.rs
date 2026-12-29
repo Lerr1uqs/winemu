@@ -2,7 +2,7 @@
 
 use crate::{Error, system::MemoryStatusArgs};
 use std::collections::BTreeMap;
-use winemu_backend_unicorn::{Machine, Prot};
+use winemu_backend_unicorn::{Machine, Prot, SharedMemory};
 use winemu_pe::{PAGE_SIZE, page_align};
 
 pub const MIN_USER_ADDRESS: u64 = 0x1_0000;
@@ -74,6 +74,7 @@ struct Allocation {
     size: u64,
     pages: Vec<Option<Protection>>,
     initial: Protection,
+    shared: bool,
 }
 
 /// Windows 虚拟地址预留和初始提交的设置。
@@ -94,6 +95,7 @@ pub(crate) struct Region {
     pub initial: Option<Protection>,
     pub current: Option<Protection>,
     pub image: bool,
+    pub shared: bool,
 }
 
 pub struct Memory {
@@ -160,6 +162,39 @@ impl Memory {
         cpu: &mut Machine,
         request: Reservation,
     ) -> Result<u64, Error> {
+        self.reserve_region(cpu, request, None)
+    }
+
+    /// 为同一共享对象建立一个独立视图，地址按 Windows 分配粒度放置。
+    pub fn map_shared(
+        &mut self,
+        cpu: &mut Machine,
+        size: u64,
+        protection: Protection,
+        backing: &SharedMemory,
+        offset: usize,
+    ) -> Result<u64, Error> {
+        self.reserve_region(
+            cpu,
+            Reservation {
+                address: 0,
+                size,
+                protection,
+                commit: true,
+                alignment: 0x1_0000,
+                top_down: false,
+            },
+            Some((backing, offset)),
+        )
+    }
+
+    /// 共用地址选择与页账本，实际 backing 由调用方的分配类型决定。
+    fn reserve_region(
+        &mut self,
+        cpu: &mut Machine,
+        request: Reservation,
+        shared: Option<(&SharedMemory, usize)>,
+    ) -> Result<u64, Error> {
         let Reservation {
             address,
             size,
@@ -172,7 +207,11 @@ impl Memory {
             return Err(Error::MemoryRequest);
         }
         let size = page_align(size);
-        let mut base = if address == 0 { SCRATCH_BASE } else { address };
+        let mut base = if address == 0 {
+            SCRATCH_BASE.next_multiple_of(alignment)
+        } else {
+            address
+        };
         if address == 0 && top_down {
             let mut limit = self.limit;
             for (&start, region) in self.allocations.iter().rev() {
@@ -206,7 +245,11 @@ impl Memory {
             if size > GUEST_MEMORY_CAPACITY - self.committed {
                 return Err(Error::MemoryRequest);
             }
-            cpu.map(base, size, protection.into())?;
+            if let Some((backing, offset)) = shared {
+                cpu.map_shared(base, size, protection.into(), backing, offset)?;
+            } else {
+                cpu.map(base, size, protection.into())?;
+            }
             self.committed += size;
         }
         self.allocations.insert(
@@ -215,6 +258,7 @@ impl Memory {
                 size,
                 pages: vec![commit.then_some(protection); (size / PAGE_SIZE) as usize],
                 initial: protection,
+                shared: shared.is_some(),
             },
         );
         Ok(base)
@@ -245,6 +289,7 @@ impl Memory {
                 initial: Some(allocation.initial),
                 current,
                 image: false,
+                shared: allocation.shared,
             });
         }
         let (current, end) = cpu.mapping_at(address)?;
@@ -260,6 +305,7 @@ impl Memory {
             initial: current,
             current,
             image: image_base.is_some(),
+            shared: false,
         })
     }
 
@@ -283,7 +329,12 @@ impl Memory {
             .range_mut(..=start)
             .next_back()
             .ok_or(Error::MemoryRequest)?;
-        if end > base + region.size {
+        if end > base + region.size
+            || (region.shared
+                && (commit
+                    || !matches!(protection, Protection::None | Protection::Read)
+                        && protection != region.initial))
+        {
             return Err(Error::MemoryRequest);
         }
         let pages = &mut region.pages
@@ -344,6 +395,19 @@ impl Memory {
         self.release_prefix(cpu, address, 0).map(|_| ())
     }
 
+    /// 解除共享视图并归还地址区间，其他视图继续持有同一 backing。
+    pub fn unmap_shared(&mut self, cpu: &mut Machine, address: u64) -> Result<(), Error> {
+        let allocation = self
+            .allocations
+            .get(&address)
+            .filter(|region| region.shared)
+            .ok_or(Error::MemoryRequest)?;
+        cpu.unmap(address, allocation.size)?;
+        self.committed -= allocation.size;
+        self.allocations.remove(&address);
+        Ok(())
+    }
+
     /// NT 堆引导用非零 `MEM_RELEASE` 裁掉预留范围的前缀；零长度释放全部。
     pub(crate) fn release_prefix(
         &mut self,
@@ -354,6 +418,7 @@ impl Memory {
         let region = self
             .allocations
             .get_mut(&address)
+            .filter(|region| !region.shared)
             .ok_or(Error::MemoryRequest)?;
         let size = if size == 0 { region.size } else { size };
         if size > region.size || size % PAGE_SIZE != 0 {
@@ -370,6 +435,7 @@ impl Memory {
             size: region.size - size,
             pages: region.pages.split_off(count),
             initial: region.initial,
+            shared: false,
         });
         self.allocations.remove(&address);
         if let Some(tail) = tail {
@@ -389,6 +455,7 @@ impl Memory {
             .allocations
             .range_mut(..=address)
             .next_back()
+            .filter(|(_, region)| !region.shared)
             .ok_or(Error::MemoryRequest)?;
         let end = if size == 0 && address == base {
             base + region.size

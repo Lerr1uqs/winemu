@@ -104,6 +104,34 @@
       "kind": "feat",
       "path": "feat/2026-12-29-host-diagnostic-logging/tasks.md",
       "sha256": "651230faa9473e45c0eb04a4760f3e5fe8f20bf5928fcc21cd70eeab62041844"
+    },
+    {
+      "archivedAt": "2026-12-30T00:51:25+08:00",
+      "id": "pe-delay-imports",
+      "kind": "feat",
+      "path": "feat/2026-12-30-pe-delay-imports/change.md",
+      "sha256": "3f1d67d7599fa6fae8e8e06d5c4beea3a21615cb2b83afbb7e4767ebab254a4f"
+    },
+    {
+      "archivedAt": "2026-12-30T00:51:25+08:00",
+      "id": "pe-delay-imports",
+      "kind": "feat",
+      "path": "feat/2026-12-30-pe-delay-imports/deltas/capability/pe-delay-imports.md",
+      "sha256": "b7aaa8b661baa099b730350dfbf3e002116728be71941bb36d00fd728c707f76"
+    },
+    {
+      "archivedAt": "2026-12-30T00:51:25+08:00",
+      "id": "pe-delay-imports",
+      "kind": "feat",
+      "path": "feat/2026-12-30-pe-delay-imports/meta-data.yaml",
+      "sha256": "045a890b94723cc08bc11f1240bbf1805b975098a35528aead82bbae07997c14"
+    },
+    {
+      "archivedAt": "2026-12-30T00:51:25+08:00",
+      "id": "pe-delay-imports",
+      "kind": "feat",
+      "path": "feat/2026-12-30-pe-delay-imports/tasks.md",
+      "sha256": "ec07119aaf21f3f5ce25fb0ca3f4fd0885f7a896041d400a4d402b67410bef07"
     }
   ],
   "version": 1

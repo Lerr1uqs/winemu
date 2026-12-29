@@ -14,6 +14,7 @@ use crate::{
 
 const TOKEN_QUERY: u32 = 8;
 const READ_CONTROL: u32 = 0x0002_0000;
+pub(crate) const ACCOUNT_IS_ADMIN: bool = false;
 // 合成 guest 的普通账户 SID，权限与宿主账户无关。
 const ACCOUNT_SID: [u8; 28] = [
     1, 5, 0, 0, 0, 0, 0, 5, // SID 版本、子授权数量、NT Authority
@@ -31,6 +32,25 @@ struct TokenUser {
 }
 
 impl GuestRuntime {
+    /// 普通桌面 guest 的令牌没有要求自动初始化 Windows Runtime 的包策略。
+    pub(crate) fn app_policy_thread_initialization(&mut self) -> Result<u64, Error> {
+        let token = self.win_arg(0)?;
+        let output = self.win_arg(1)?;
+        if token == 0 || output == 0 {
+            return Ok(87);
+        }
+        // Windows 的主令牌、线程令牌和有效线程令牌分别使用伪句柄 -4、-5、-6。
+        if !matches!(token as i64, -6..=-4) {
+            match self.processes.token_access(token) {
+                Some(access) if access & TOKEN_QUERY != 0 => {}
+                Some(_) => return Ok(5),
+                None => return Ok(6),
+            }
+        }
+        self.write(output, &0u32.to_le_bytes())?;
+        Ok(0)
+    }
+
     /// 验证 guest 进程权限并返回只读令牌句柄。
     pub(crate) fn open_process_token(&mut self) -> Result<u64, Error> {
         let process = self.win_arg(0)?;
@@ -98,7 +118,10 @@ impl GuestRuntime {
             };
             self.write(output, user.as_bytes())?;
         } else {
-            self.write(output, &u32::from(info != 20).to_le_bytes())?;
+            self.write(
+                output,
+                &u32::from(info != 20 || ACCOUNT_IS_ADMIN).to_le_bytes(),
+            )?;
         }
         Ok(1)
     }
