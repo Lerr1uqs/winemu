@@ -25,6 +25,7 @@ enum State {
 pub(crate) struct Wait {
     pub(crate) target: Option<u32>,
     pub(crate) deadline: Option<u64>,
+    pub(crate) at_win32_entry: bool,
 }
 
 struct Thread {
@@ -42,6 +43,15 @@ pub(crate) struct Scheduler {
 }
 
 impl Scheduler {
+    /// 当前线程让出后是否有其他线程可立即执行。
+    pub(crate) fn can_yield(&self) -> bool {
+        self.threads.values().any(|thread| match thread.state {
+            State::Ready(_) => true,
+            State::Waiting(_, wait) => self.wait_result(wait).is_some(),
+            _ => false,
+        })
+    }
+
     /// 建立主线程，后续线程由 `CreateThread` 发布。
     pub(crate) fn new() -> Self {
         let main = Thread {
@@ -269,7 +279,10 @@ impl Scheduler {
         let state = std::mem::replace(&mut thread.state, State::Running);
         let (context, result) = match state {
             State::Ready(context) => (context, None),
-            State::Waiting(context, wait) => (context, self.wait_result(wait)),
+            State::Waiting(context, wait) => (
+                context,
+                self.wait_result(wait).filter(|_| wait.at_win32_entry),
+            ),
             _ => unreachable!("只选择就绪或等待已结束的线程"),
         };
         self.current = next;

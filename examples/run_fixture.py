@@ -4,8 +4,9 @@ from pathlib import Path
 
 import click
 
-from winemu import CallContext, Emulator, Hive
-from winemu._cli import write_json_report
+from winemu import CallContext, Emulator, Hive, WinEmuError
+from winemu._diagnostics import diagnostic_options
+from winemu._cli import report_failure, write_json_report
 
 BUILD = Path(__file__).resolve().parents[1] / "build"
 DEFAULT_EXE = BUILD / "fixtures" / "main.exe"
@@ -16,6 +17,7 @@ DEFAULT_REPORT = BUILD / "reports" / "fixture.json"
 @click.argument("exe_path", metavar="[EXE]", type=click.Path(path_type=Path, dir_okay=False), default=DEFAULT_EXE)
 @click.option("-m", "--human", is_flag=True, help="在终端显示带颜色的结果。默认写入 build/reports/fixture.json")
 @click.option("--report", type=click.Path(path_type=Path, dir_okay=False), help="指定 JSON 报告路径")
+@diagnostic_options(DEFAULT_REPORT)
 def main(exe_path: Path, human: bool, report: Path | None) -> None:
     """配置程序预期的虚拟环境并记录 guest 执行结果。"""
     if not exe_path.is_file():
@@ -38,16 +40,20 @@ def main(exe_path: Path, human: bool, report: Path | None) -> None:
         ctx.write(ptr, b"winemu")
         return sum(ctx.arg(i) for i in range(6))
 
-    exe = emu.load(exe_path)
-    with emu.trace(limit=30_000) as capture:
-        status = emu.run(exe)
+    if report is None and not human:
+        report = DEFAULT_REPORT
+    try:
+        exe = emu.load(exe_path)
+        with emu.trace(limit=30_000) as capture:
+            status = emu.run(exe)
+    except WinEmuError as error:
+        report_failure(error, report, human=human)
+        raise click.ClickException(str(error)) from error
     events, dropped = emu.take_events()
 
     # 从同一次执行提取 guest 输出和计数，供终端和自动化读取。
     output = [event.data.decode("utf-8") for event in events if event.kind == "output" and event.data is not None]
     modules = [module.name for module in emu.modules]
-    if report is None and not human:
-        report = DEFAULT_REPORT
     if report is not None:
         write_json_report(report, {
             "output": output, "modules": modules, "guest_instructions": len(capture.instructions),

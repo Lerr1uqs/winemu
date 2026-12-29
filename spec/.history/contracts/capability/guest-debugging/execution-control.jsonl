@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2026-12-29 11:15:24+08:00", "changeId": "guest-debugging", "source": "sync", "title": "SDK 调试会话", "content": "会话能为一个 guest 调用建立暂停现场，并按需继续、单步及请求暂停。断点可删除。可为 guest 地址范围启用读和写 watchpoint，暂停现场给出指令地址、访存地址、操作方向及长度。调试会话沿用原有 API 回调、Interceptor、线程上下文及指令追踪。", "historyId": "ac3fb378c55b4208a297d2ed09d2292a"}

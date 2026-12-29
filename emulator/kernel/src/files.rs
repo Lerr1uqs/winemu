@@ -37,6 +37,11 @@ impl FileAttributes {
     pub fn flags(&self) -> u32 {
         self.attributes.get()
     }
+
+    /// 返回虚拟文件的完整长度，供 NT 文件信息结构复用。
+    pub(crate) fn size(&self) -> u64 {
+        u64::from(self.size_high.get()) << 32 | u64::from(self.size_low.get())
+    }
 }
 
 /// FindFirstFileW/FindNextFileW 返回的标准数据布局。
@@ -279,12 +284,24 @@ impl Files {
 
     /// 从游标位置读取数据并推进到实际传输结束处。
     pub fn read(&mut self, handle: u64, size: u32) -> Option<&[u8]> {
+        self.read_at(handle, size, None)
+    }
+
+    /// 读取指定位置或当前游标，同步打开的句柄保留读取结束位置。
+    pub(crate) fn read_at(
+        &mut self,
+        handle: u64,
+        size: u32,
+        position: Option<u64>,
+    ) -> Option<&[u8]> {
         let file = self.handles.get_mut(&handle)?;
-        let start = usize::try_from(file.position)
-            .unwrap_or(usize::MAX)
-            .min(file.bytes.len());
+        let position = position.unwrap_or(file.position);
+        if position >= file.bytes.len() as u64 || size == 0 {
+            return Some(&[]);
+        }
+        let start = usize::try_from(position).expect("读取位置已小于文件字节长度");
         let end = start + (size as usize).min(file.bytes.len() - start);
-        file.position += (end - start) as u64;
+        file.position = end as u64;
         Some(&file.bytes[start..end])
     }
 

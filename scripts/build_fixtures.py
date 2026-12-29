@@ -25,10 +25,25 @@ def build(output: Path) -> None:
     for name in ("kernel32", "advapi32", "shim", "ntdll", "ole32", "oleaut32"):
         run(dlltool, "-m", "i386:x86-64", "-d", str(FIXTURES / f"{name}.def"), "-l", f"{name}.lib")
 
-    for name in ("leaf", "bridge", "dynamic", "tls_fixture", "main", "native_system", "native_heap", "commands", "com_server", "wmi", "init_once"):
+    for name in (
+        "leaf",
+        "bridge",
+        "dynamic",
+        "tls_fixture",
+        "main",
+        "native_system",
+        "native_heap",
+        "commands",
+        "com_server",
+        "wmi",
+        "init_once",
+        "native_integration",
+    ):
+        # 调试 DLL 需要保留可用于回溯的 Windows x64 异常目录。
+        unwind = ("-funwind-tables",) if name == "native_integration" else ()
         run(
             clang, "--target=x86_64-pc-windows-msvc", "-O2", "-ffreestanding",
-            "-fno-stack-protector", "-c", str(FIXTURES / f"{name}.c"), "-o", f"{name}.obj",
+            "-fno-stack-protector", *unwind, "-c", str(FIXTURES / f"{name}.c"), "-o", f"{name}.obj",
         )
 
     run(link, "/nologo", "/nodefaultlib", "/dll", "/entry:DllMain", "/base:0x180000000",
@@ -45,6 +60,9 @@ def build(output: Path) -> None:
         "/out:native_system.exe", "native_system.obj", "ntdll.lib")
     run(link, "/nologo", "/nodefaultlib", "/subsystem:console", "/entry:entry",
         "/out:native_heap.exe", "native_heap.obj", "kernel32.lib")
+
+    run(link, "/nologo", "/nodefaultlib", "/dll", "/noentry",
+        "/out:native_integration.dll", "native_integration.obj", "ntdll.lib", "kernel32.lib")
 
     run(link, "/nologo", "/nodefaultlib", "/subsystem:console", "/entry:entry",
         "/out:commands.exe", "commands.obj", "kernel32.lib")

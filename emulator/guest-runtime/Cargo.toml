@@ -8,6 +8,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+iced-x86.workspace = true
+log.workspace = true
 winemu-pe.workspace = true
 winemu-backend-unicorn.workspace = true
 winemu-kernel.workspace = true

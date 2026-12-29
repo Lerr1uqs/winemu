@@ -1,7 +1,7 @@
 """验证 Turing SDK DLL 的初始化、工厂导出及 item 的 Win32 API 依赖。"""
 
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 import os
@@ -14,8 +14,9 @@ from uuid import UUID
 
 import click
 
-from winemu import Emulator, Module, WinEmuError
-from winemu._cli import echo_api, write_json_report
+from winemu import Emulator, GuestSnapshot, Module, WinEmuError
+from winemu._diagnostics import diagnostic_options
+from winemu._cli import echo_api, echo_guest, report_failure, write_json_report
 from winemu._native_heap import HeapEvidence, heap_evidence
 from winemu.system_libraries import AssetError, configured_system32
 
@@ -72,6 +73,7 @@ class ItemResult:
     device_api_results: dict[str, list[int]]
     missing: str | None = None
     error: str | None = None
+    guest: GuestSnapshot | None = None
     dropped_events: int = 0
     fast_fail_reason: int | None = None
     native_heap: HeapEvidence | None = None
@@ -170,14 +172,17 @@ def audit_item(
     status: Literal["returned", "missing_api", "guest_error"] = "returned"
     missing = None
     error = None
+    guest = None
     with emu.trace(limit=200_000) if heap_asset else nullcontext() as trace:
         try:
             if emu.call(invoke, function, output) != output:
                 raise WinEmuError("回调没有返回 std::string 的返回区地址")
         except MissingImport as failure:
             status, missing, error = "missing_api", failure.api, str(failure)
+            guest = GuestSnapshot.from_error(failure)
         except WinEmuError as failure:
             status, error = "guest_error", str(failure)
+            guest = GuestSnapshot.from_error(failure)
     events, dropped = emu.take_events()
     evidence = None
     if heap_asset is not None and trace is not None:
@@ -209,6 +214,7 @@ def audit_item(
         device_api_results=device_results,
         missing=missing,
         error=error,
+        guest=guest,
         dropped_events=dropped,
         fast_fail_reason=fast_fail,
         native_heap=evidence,
@@ -253,6 +259,8 @@ def echo_item_status(result: ItemResult) -> None:
     click.echo(f"item {result.item}  {status}")
     if result.error:
         click.echo(f"  {result.error}", err=True)
+    if result.guest is not None:
+        echo_guest(result.guest)
 
 
 def show_item(result: ItemResult) -> None:
@@ -298,7 +306,7 @@ def present_audit(
                     {
                         key: value
                         for key, value in asdict(item).items()
-                        if key != "native_heap" or value is not None
+                        if key not in ("native_heap", "guest") or value is not None
                     }
                     for item in results
                 ],
@@ -316,6 +324,15 @@ def present_audit(
         click.echo(f"  {occurrences:3}  {api}")
     if report is not None:
         click.echo(f"报告 {report}")
+
+
+def turing_report_path(options: Mapping[str, object]) -> Path:
+    """返回当前子命令将使用的默认报告路径。"""
+    item = options.get("item")
+    if not options.get("items") and item is None:
+        return REPORTS / "turing-factory.json"
+    stem = "turing-items" if options.get("items") else f"turing-item-{item}"
+    return REPORTS / (f"{stem}-native-heap.json" if options.get("native_heap") else f"{stem}.json")
 
 
 @click.command(help=__doc__)
@@ -350,6 +367,7 @@ def present_audit(
     is_flag=True,
     help="在终端显示带颜色的结果。默认将 JSON 写入 build/reports",
 )
+@diagnostic_options(turing_report_path)
 def main(
     dll: Path,
     occupy_with: Path | None,
@@ -384,11 +402,11 @@ def main(
     )
     if items or item is not None:
         if report is None and not human:
-            stem = "turing-items" if items else f"turing-item-{item}"
-            report = REPORTS / (f"{stem}-native-heap.json" if native_heap else f"{stem}.json")
+            report = turing_report_path({"items": items, "item": item, "native_heap": native_heap})
         try:
             results = audit_items(factory, item=item, show_progress=human)
         except (AssetError, OSError, ValueError, WinEmuError) as error:
+            report_failure(error, report, human=human)
             raise click.ClickException(str(error)) from error
         if item is not None and human:
             show_item(results[0])
@@ -403,12 +421,16 @@ def main(
             raise click.ClickException(f"{failed} 项回调执行失败")
         return
 
-    emu, module = factory.create()
-    with emu.trace(module.base, module.base + module.size, limit=200_000) as trace:
-        emu.initialize()
-        calls = verify_factory(emu, module)
     if report is None and not human:
-        report = REPORTS / "turing-factory.json"
+        report = turing_report_path({})
+    try:
+        emu, module = factory.create()
+        with emu.trace(module.base, module.base + module.size, limit=200_000) as trace:
+            emu.initialize()
+            calls = verify_factory(emu, module)
+    except (AssetError, OSError, ValueError, WinEmuError) as error:
+        report_failure(error, report, human=human)
+        raise click.ClickException(str(error)) from error
     if report is not None:
         write_json_report(
             report,

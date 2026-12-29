@@ -5,7 +5,7 @@
     reason = "PyO3 路径和参数序列提取所有权，错误转换用于 map_err"
 )]
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Once};
 
 use pyo3::{
     create_exception,
@@ -14,8 +14,8 @@ use pyo3::{
     types::{PyBytes, PyModule},
 };
 use winemu_guest_runtime::{
-    CommandOutput, Error, Event, GuestEvent, GuestRuntime, Module, Protection, Register,
-    RegistryValue, Symbol, VirtualProcess,
+    CommandOutput, DebugSnapshot, Error, Event, GuestEvent, GuestRuntime, MemoryAccess, Module,
+    Protection, Register, RegistryValue, StackFrame, Symbol, VirtualProcess,
 };
 
 create_exception!(_winemu, WinEmuError, PyRuntimeError);
@@ -78,12 +78,15 @@ enum StopKind {
     Breakpoint,
     Enter,
     Leave,
+    DebugLimit,
+    Watchpoint,
 }
 
 #[pyclass(name = "Stop", module = "winemu._winemu", frozen, get_all)]
 struct PyStop {
     kind: StopKind,
     value: u64,
+    access: Option<PyMemoryAccess>,
 }
 
 impl From<Event> for PyStop {
@@ -97,8 +100,97 @@ impl From<Event> for PyStop {
             Event::Breakpoint(value) => (StopKind::Breakpoint, value),
             Event::InterceptorEnter(value) => (StopKind::Enter, value),
             Event::InterceptorLeave(value) => (StopKind::Leave, value),
+            Event::DebugLimit(value) => (StopKind::DebugLimit, value),
+            Event::Watchpoint(access) => {
+                return Self {
+                    kind: StopKind::Watchpoint,
+                    value: access.pc,
+                    access: Some(access.into()),
+                };
+            }
         };
-        Self { kind, value }
+        Self {
+            kind,
+            value,
+            access: None,
+        }
+    }
+}
+
+#[pyclass(
+    name = "NativeMemoryAccess",
+    module = "winemu._winemu",
+    frozen,
+    get_all
+)]
+#[derive(Clone)]
+struct PyMemoryAccess {
+    thread: u32,
+    pc: u64,
+    address: u64,
+    size: usize,
+    kind: &'static str,
+}
+
+impl From<MemoryAccess> for PyMemoryAccess {
+    /// 将 CPU 访存记录交给 Python 会话和诊断报告。
+    fn from(access: MemoryAccess) -> Self {
+        Self {
+            thread: access.thread,
+            pc: access.pc,
+            address: access.address,
+            size: access.size,
+            kind: access.kind,
+        }
+    }
+}
+
+#[pyclass(name = "NativeStackFrame", module = "winemu._winemu", frozen, get_all)]
+#[derive(Clone)]
+struct PyStackFrame {
+    address: u64,
+    stack_pointer: u64,
+    module: Option<String>,
+    rva: Option<u32>,
+    symbol: Option<String>,
+}
+
+impl From<StackFrame> for PyStackFrame {
+    /// 投影一帧的地址、栈指针及 PE 定位信息。
+    fn from(frame: StackFrame) -> Self {
+        Self {
+            address: frame.address,
+            stack_pointer: frame.stack_pointer,
+            module: frame.module,
+            rva: frame.rva,
+            symbol: frame.symbol,
+        }
+    }
+}
+
+#[pyclass(name = "NativeSnapshot", module = "winemu._winemu", frozen, get_all)]
+struct PySnapshot {
+    thread: u32,
+    registers: Vec<(&'static str, u64)>,
+    frames: Vec<PyStackFrame>,
+    unwind_end: &'static str,
+    access: Option<PyMemoryAccess>,
+}
+
+impl From<DebugSnapshot> for PySnapshot {
+    /// 将 guest 现场投影成只读的 Python 数据。
+    fn from(snapshot: DebugSnapshot) -> Self {
+        Self {
+            thread: snapshot.thread,
+            registers: snapshot.registers,
+            frames: snapshot
+                .frames
+                .into_iter()
+                .map(PyStackFrame::from)
+                .collect(),
+            unwind_end: snapshot.unwind_end,
+            access: snapshot.access.map(PyMemoryAccess::from),
+        }
     }
 }
 
@@ -174,6 +266,31 @@ impl PyRuntime {
     /// 注册 guest 指令断点。
     fn breakpoint(&mut self, address: u64) {
         self.0.breakpoint(address);
+    }
+
+    /// 移除注册过的脚本地址断点。
+    fn remove_breakpoint(&mut self, address: u64) {
+        self.0.remove_breakpoint(address);
+    }
+
+    /// 注册 guest 内存读写监视并返回其编号。
+    fn watchpoint(&mut self, address: u64, size: u64, read: bool, write: bool) -> PyResult<u64> {
+        self.0
+            .watchpoint(address, size, read, write)
+            .map_err(project)
+    }
+
+    /// 按编号移除监视。
+    fn remove_watchpoint(&mut self, id: u64) -> PyResult<bool> {
+        self.0.remove_watchpoint(id).map_err(project)
+    }
+
+    /// 读取当前未被恢复的 guest 停点。
+    fn debug_snapshot(&self) -> PyResult<PySnapshot> {
+        self.0
+            .debug_snapshot(None)
+            .map(PySnapshot::from)
+            .map_err(project)
     }
 
     /// 注册函数入口和返回拦截。
@@ -459,8 +576,15 @@ impl PyRuntime {
     }
 
     /// 驱动 guest 到下一个 Python 停点。
-    fn advance(&mut self) -> PyResult<PyStop> {
-        self.0.advance().map(PyStop::from).map_err(project)
+    fn advance(&mut self, py: Python<'_>) -> PyResult<PyStop> {
+        let result = self.0.advance();
+        self.project_execution(py, result)
+    }
+
+    /// 驱动调试执行，单步或在有界指令片后返回 Python。
+    fn advance_debug(&mut self, py: Python<'_>, step: bool) -> PyResult<PyStop> {
+        let result = self.0.advance_debug(step);
+        self.project_execution(py, result)
     }
 
     /// 获取函数入口参数。
@@ -507,6 +631,22 @@ impl PyRuntime {
     }
 }
 
+impl PyRuntime {
+    /// 在错误交给 Python 之前采集仍停在故障现场的 guest 状态。
+    fn project_execution(&self, py: Python<'_>, result: Result<Event, Error>) -> PyResult<PyStop> {
+        result.map(PyStop::from).map_err(|error| {
+            let snapshot = self.0.debug_snapshot(Some(&error)).ok();
+            let error = project(error);
+            if let Some(snapshot) = snapshot {
+                let _ = error
+                    .value(py)
+                    .setattr("guest_snapshot", PySnapshot::from(snapshot));
+            }
+            error
+        })
+    }
+}
+
 /// 发布 Python 扩展模块。
 #[pymodule]
 fn _winemu(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -517,5 +657,32 @@ fn _winemu(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<StopKind>()?;
     module.add_class::<PyInstruction>()?;
     module.add_class::<PyEvent>()?;
+    module.add_class::<PyMemoryAccess>()?;
+    module.add_class::<PyStackFrame>()?;
+    module.add_class::<PySnapshot>()?;
+    module.add_function(wrap_pyfunction!(configure_native_logging, module)?)?;
+    Ok(())
+}
+
+/// 给命令设置 Rust 日志阈值，关闭时不构造高频日志消息。
+#[pyfunction]
+fn configure_native_logging(level: &str) -> PyResult<()> {
+    static INSTALL: Once = Once::new();
+    let threshold = match level {
+        "off" | "fatal" => log::LevelFilter::Off,
+        "debug" => log::LevelFilter::Debug,
+        "info" => log::LevelFilter::Info,
+        "warning" => log::LevelFilter::Warn,
+        "error" => log::LevelFilter::Error,
+        _ => return Err(PyValueError::new_err("未知日志级别")),
+    };
+    if threshold != log::LevelFilter::Off {
+        INSTALL.call_once(|| {
+            let _ = pyo3::Python::with_gil(|py| {
+                pyo3_log::Logger::new(py, pyo3_log::Caching::Loggers).map(pyo3_log::Logger::install)
+            });
+        });
+    }
+    log::set_max_level(threshold);
     Ok(())
 }

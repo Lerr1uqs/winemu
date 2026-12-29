@@ -21,6 +21,9 @@ winemu-kernel = { path = "emulator/kernel" }
 winemu-guest-runtime = { path = "emulator/guest-runtime" }
 object = { version = "0.39", default-features = false, features = ["pe", "read_core", "std", "unaligned"] }
 pyo3 = { version = "0.24", features = ["abi3-py311", "extension-module"] }
+pyo3-log = "=0.12.4"
+log = "0.4"
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder"] }
 thiserror = "2"
 unicorn-engine = { version = "=2.1.5", default-features = false, features = ["arch_x86"] }
 zerocopy = { version = "0.8", features = ["derive"] }

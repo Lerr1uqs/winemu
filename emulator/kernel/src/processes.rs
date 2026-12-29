@@ -336,6 +336,11 @@ impl Processes {
         )
     }
 
+    /// 区分 pipe 对象与文件及标准输出设备。
+    pub(crate) fn is_pipe(&self, handle: u64) -> bool {
+        matches!(self.handles.get(&handle), Some(Handle::Pipe { .. }))
+    }
+
     /// 同步读取管道。保留缓冲数据直到被读走，关闭写端后返回 EOF 对应的错误。
     pub fn pipe_read(&mut self, handle: u64, size: u32) -> Option<Result<Vec<u8>, u32>> {
         let Handle::Pipe {

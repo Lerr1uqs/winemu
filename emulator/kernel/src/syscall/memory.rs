@@ -5,12 +5,12 @@ use winemu_pe::{PAGE_SIZE, page_align};
 
 use crate::{
     Error,
-    memory::{Memory, Protection, SCRATCH_END},
+    memory::{Memory, Protection, Reservation, SCRATCH_END},
 };
 
 use super::{
-    ACCESS_VIOLATION, ALLOCATION_GRANULARITY, CURRENT_PROCESS, Call, INVALID_HANDLE,
-    INVALID_PARAMETER, dword,
+    ACCESS_VIOLATION, ALLOCATION_GRANULARITY, CURRENT_PROCESS, Call, INFO_LENGTH_MISMATCH,
+    INVALID_HANDLE, INVALID_INFO_CLASS, INVALID_PARAMETER, dword,
 };
 
 const MEM_COMMIT: u32 = 0x1000;
@@ -18,6 +18,9 @@ const MEM_RESERVE: u32 = 0x2000;
 const MEM_DECOMMIT: u32 = 0x4000;
 const MEM_RELEASE: u32 = 0x8000;
 const MEM_TOP_DOWN: u32 = 0x10_0000;
+const MEM_FREE: u32 = 0x1_0000;
+const MEM_PRIVATE: u32 = 0x2_0000;
+const MEM_IMAGE: u32 = 0x100_0000;
 const MEM_RESERVE_COMMIT: u32 = MEM_RESERVE | MEM_COMMIT;
 const CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
 
@@ -114,11 +117,14 @@ impl Operation {
                     MEM_RESERVE | MEM_RESERVE_COMMIT | MEM_COMMIT => memory
                         .reserve_aligned(
                             call.cpu,
-                            base,
-                            size,
-                            (flags & MEM_COMMIT != 0).then_some(protection),
-                            ALLOCATION_GRANULARITY,
-                            top_down,
+                            Reservation {
+                                address: base,
+                                size,
+                                protection,
+                                commit: flags & MEM_COMMIT != 0,
+                                alignment: ALLOCATION_GRANULARITY,
+                                top_down,
+                            },
                         )
                         .map(|address| base = address),
                     _ => return Ok(INVALID_PARAMETER),
@@ -152,6 +158,90 @@ impl Operation {
             Err(error) => Err(error),
         }
     }
+}
+
+/// 返回 x64 MEMORY_BASIC_INFORMATION 中的页区间、状态和保护。
+pub(super) fn query(
+    call: &mut Call<'_>,
+    memory: &Memory,
+    image_base: &dyn Fn(u64) -> Option<u64>,
+) -> Result<u32, Error> {
+    const MEMORY_BASIC_INFORMATION: u32 = 0;
+    const LENGTH: u64 = 48;
+    if call.argument(0)? != CURRENT_PROCESS {
+        return Ok(INVALID_HANDLE);
+    }
+    if dword(call.argument(2)?) != MEMORY_BASIC_INFORMATION {
+        return Ok(INVALID_INFO_CLASS);
+    }
+    let base = call.argument(1)? & !(PAGE_SIZE - 1);
+    let output = call.argument(3)?;
+    let returned = call.argument(5)?;
+    if base >= SCRATCH_END {
+        return Ok(INVALID_PARAMETER);
+    }
+    if call.argument(4)? < LENGTH {
+        return Ok(INFO_LENGTH_MISMATCH);
+    }
+    if !call.cpu.allows_access(output, LENGTH, Prot::WRITE)?
+        || (returned != 0 && !call.cpu.allows_access(returned, 8, Prot::WRITE)?)
+    {
+        return Ok(ACCESS_VIOLATION);
+    }
+    let region = memory.query(call.cpu, base, image_base(base))?;
+    let state = match (region.allocation, region.current) {
+        (None, _) => MEM_FREE,
+        (_, None) => MEM_RESERVE,
+        (_, Some(_)) => MEM_COMMIT,
+    };
+    let kind = if region.image {
+        MEM_IMAGE
+    } else if region.allocation.is_some() {
+        MEM_PRIVATE
+    } else {
+        0
+    };
+    let mut data = [0; 48];
+    data[..8].copy_from_slice(&base.to_le_bytes());
+    data[8..16].copy_from_slice(&region.allocation.unwrap_or(0).to_le_bytes());
+    data[16..20].copy_from_slice(
+        &region
+            .initial
+            .map_or(0, |protection| protection as u32)
+            .to_le_bytes(),
+    );
+    data[24..32].copy_from_slice(&region.size.to_le_bytes());
+    data[32..36].copy_from_slice(&state.to_le_bytes());
+    data[36..40].copy_from_slice(
+        &region
+            .current
+            .map_or(0, |protection| protection as u32)
+            .to_le_bytes(),
+    );
+    data[40..44].copy_from_slice(&kind.to_le_bytes());
+    call.cpu.write(output, &data)?;
+    if returned != 0 {
+        call.cpu.write(returned, &LENGTH.to_le_bytes())?;
+    }
+    Ok(0)
+}
+
+/// 使当前进程动态写入过的 guest 指令翻译失效。
+pub(super) fn flush(call: &mut Call<'_>) -> Result<u32, Error> {
+    if call.argument(0)? != CURRENT_PROCESS {
+        return Ok(INVALID_HANDLE);
+    }
+    let address = call.argument(1)?;
+    let size = call.argument(2)?;
+    if address == 0 {
+        call.cpu.flush_instructions(None)?;
+    } else if size != 0 {
+        let Some(end) = address.checked_add(size) else {
+            return Ok(INVALID_PARAMETER);
+        };
+        call.cpu.flush_instructions(Some(address..end))?;
+    }
+    Ok(0)
 }
 
 /// 当前堆引导传入一项全零的地址范围要求，表示由系统选择地址。

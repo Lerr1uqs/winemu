@@ -200,7 +200,32 @@ uv run python cases/turing_sdk.py --items --system32 /path/to/System32 --report 
 - Win32 API 首批实现覆盖进程身份、命令行、环境变量、模块句柄和动态装载、线程调度和等待、COM apartment 初始化、页分配、堆的基本分配、注册表、只读文件和标准输出。A 版字符串按 UTF-8 投影，W 版按 UTF-16LE 投影。
 - 线程在一个宿主线程内按指令时间片调度，使用独立的栈、TEB、LastError 和 TLS。当前支持线程句柄等待、`Sleep` 和有限超时。
 - 静态加载遇到缺失导入会给出 DLL 和符号名。普通 DLL 可用 Python 补环境或从已配置的目录取得。真实系统库验收覆盖 `ntdll.dll!RtlCompareMemory` 和上述 Windows 堆路径。
-- 当前尚缺完整 NT syscall、SEH/unwind、通用延迟导入、PEB 模块链表、GUI 和完整 Windows API 覆盖。系统 COM 服务当前覆盖进程内类和本地 WMI 清单。调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。页保护实现覆盖显式分配区间，Win32 的虚拟内存、文件和注册表 API 是子集。
+- 当前接入的 NT 服务见 [syscall 组件 spec](spec/specs/component/kernel-syscall/spec.md)。Guest 调试支持基于 x64 PE 元数据的栈回溯。SEH 的异常交付、通用延迟导入、PEB 模块链表和完整 GUI 仍待实现。系统 COM 服务当前覆盖进程内类和本地 WMI 清单。脚本调用约定覆盖整数、指针和相应的返回，浮点和聚合 ABI 留待后续。
 - 验收宿主为 Linux/WSL。Windows 和 macOS 宿主的发行构建与验证仍待完成。
 
 [设计说明](design.md) · [结构和执行流程](visualized/index.html)
+
+## 原生系统服务集成验收
+
+```bash
+uv run python scripts/build_fixtures.py
+uv run python cases/native_integration.py --system32 /path/to/System32 -m
+uv run python cases/public_dll.py --system32 /path/to/System32 --sample sqlite --download -m
+```
+
+集成 DLL 从真实 `ntdll.dll` 执行虚拟内存、系统和进程信息、文件、注册表与调度用例。SQLite 样本加载官方公开的 x64 发布物，并在内存数据库执行查询。下载选项校验发布包和 DLL 的固定摘要，保存到 `build/public-dll/`。用例也可选择 `--sample libdeflate` 检查原生 CRT 依赖并报告实际停点。
+
+## 调试和宿主日志
+
+`emu.debug_call(address, *args)` 在函数入口建立调试会话，`emu.debug_run(module)` 用于 EXE。用 `session.step()`、`session.continue_()` 执行，用 `session.request_pause()` 请求暂停。可以用 `emu.breakpoint(address)` 和 `emu.watchpoint(address, size)` 设置停点，随后分别调用 `remove_breakpoint` 和 `remove_watchpoint` 移除。内存监视在访问指令执行后返回访问记录和当前线程快照。
+
+```bash
+uv run python cases/native_integration.py --system32 /path/to/System32 --fault -m
+uv run python cases/native_integration.py --system32 /path/to/System32 --log-level debug \
+  --log-file build/logs/winemu.log --log-rotation '100 MB' \
+  --log-rotation '1 day' --log-retention '7 days'
+```
+
+`--fault` 以非零状态结束并交付 guest 调用栈与故障访存。默认 Agent 模式写 JSON 并输出一行报告路径，`-m` 显示终端视图。
+
+诊断日志默认关闭。开启后默认写 stderr，或通过 `--log-file` 追加到 UTF-8 文件。`--log-retention` 也可用数字指定保留文件数。需要裁剪 Rust 的 debug 和 trace 时，运行 `uv build --wheel -C 'build-args=--features strip-native-debug-logs'`。

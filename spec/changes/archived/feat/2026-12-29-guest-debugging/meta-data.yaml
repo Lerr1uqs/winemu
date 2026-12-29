@@ -1,0 +1,24 @@
+id: guest-debugging
+title: Guest Debugging
+kind: feat
+priority: P2
+createdAt: '2026-12-29T10:44:37+08:00'
+updatedAt: '2026-12-29T11:15:24+08:00'
+affects:
+- type: capability
+  id: guest-debugging
+  change: create
+- type: architecture
+  id: winemu
+  change: modify
+baseVersions:
+  architecture:winemu:observability: 
+    19610b69d9b2238e3a19b61ab5c38de49934a301fbaac820e347598b2b32d12d
+sync:
+  appliedAt: '2026-12-29T11:15:24+08:00'
+  deltaHashes:
+    architecture/winemu.md: 
+      585bda4cfaba81d9ea779569497b180160a8e9535f5bc62a7536f37ee3e1ba04
+    capability/guest-debugging.md: 
+      6f8bf9e2f6a5f1d46d9ce25011cd8df0f4ddea58c5aca66e440ffd69b86da293
+  historyId: ac3fb378c55b4208a297d2ed09d2292a

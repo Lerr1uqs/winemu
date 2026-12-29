@@ -1,0 +1,16 @@
+id: host-diagnostic-logging
+title: WinEmu 宿主诊断日志
+kind: feat
+priority: P2
+createdAt: '2026-12-28T01:42:50+08:00'
+updatedAt: '2026-12-29T11:15:25+08:00'
+affects:
+- type: capability
+  id: host-diagnostic-logging
+  change: create
+sync:
+  appliedAt: '2026-12-29T11:15:25+08:00'
+  deltaHashes:
+    capability/host-diagnostic-logging.md: 
+      e9b290225cc46c96142bfe8c80e140a3a8d9269ea021ba15cf08f98e50d169c9
+  historyId: 2f5f3cf4ead248fcbdca755f61d1aadb

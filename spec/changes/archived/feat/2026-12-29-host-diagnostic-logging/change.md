@@ -50,3 +50,7 @@ CLI 的 `fatal` 映射到库的 `CRITICAL`。Rust 的 `log` 最高级别为 `Err
 - 用小文件和短时间间隔分别验证按大小与按时间轮转，以及组合配置时任一条件可触发。用临时日志目录分别验证按文件年龄、按文件数量清理和默认保留历史文件。
 - 对比普通构建和启用 `strip-native-debug-logs` 的构建。使用同一个 `--log-level debug`，确认裁剪构建保留 Python `debug` 和 Rust `info`，普通构建还能输出 Rust `debug`。
 - 核对每次成功运行的 Agent 模式只在 `stdout` 打印报告路径，报告中的执行事件和 guest 返回值一致。再使用 `--human/-m` 验证终端报告视图，并验证关闭日志时，既有失败入口仍提供错误信息和非零退出码。
+
+## 实现入口
+
+共享 Click 装饰器负责解析选项、验证报告路径及配置单次命令的输出。Rust 装载、syscall 和执行错误使用 `log`，由 PyO3 接入同一个 Loguru sink。集成用例和现有 PE 运行入口采用同一配置。Rust 扩展发布可选的 `strip-native-debug-logs` feature。

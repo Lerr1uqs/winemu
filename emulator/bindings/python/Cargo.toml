@@ -15,4 +15,9 @@ doctest = false
 
 [dependencies]
 pyo3.workspace = true
+pyo3-log.workspace = true
+log.workspace = true
 winemu-guest-runtime.workspace = true
+
+[features]
+strip-native-debug-logs = ["log/max_level_info"]

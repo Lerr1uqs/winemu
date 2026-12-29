@@ -9,7 +9,8 @@ from uuid import UUID
 import click
 
 from winemu import Emulator, VirtualProcess, WinEmuError
-from winemu._cli import echo_api, write_json_report
+from winemu._diagnostics import diagnostic_options
+from winemu._cli import echo_api, report_failure, write_json_report
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PE = ROOT / "assets" / "TestcaseCtfTuringSDK.dll"
@@ -189,20 +190,24 @@ def query_signature(emu: Emulator, pe: Path, scratch: int) -> tuple[int, int, in
 @click.argument("pe", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=DEFAULT_PE)
 @click.option("-m", "--human", is_flag=True, help="在终端显示带颜色的结果。默认写入 build/reports/windows-apis.json")
 @click.option("--report", type=click.Path(path_type=Path, dir_okay=False), help="指定 JSON 报告路径")
+@diagnostic_options(DEFAULT_REPORT)
 def main(pe: Path, human: bool, report: Path | None) -> None:
     """运行文件、签名及进程查询，默认读取 assets 中的已签名 DLL。"""
     emu = Emulator(command_line=r"C:\demo\demo.exe")
     emu.configure_certificate_store("ROOT", ())
     scratch = emu.allocate(1024)
+    if report is None and not human:
+        report = DEFAULT_REPORT
     try:
         handle, bytes_read, content, file_closed = query_file(emu, scratch)
         query_result, signer_size, signer_version, trust_status, trust_closed = query_signature(emu, pe, scratch)
         processes, threads, pids, image_path = query_processes(emu, scratch)
+    except WinEmuError as error:
+        report_failure(error, report, human=human)
+        raise click.ClickException(str(error)) from error
     finally:
         emu.free(scratch)
 
-    if report is None and not human:
-        report = DEFAULT_REPORT
     if report is not None:
         events, dropped = emu.take_events()
         write_json_report(report, {

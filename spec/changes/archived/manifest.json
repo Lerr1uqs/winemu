@@ -1,0 +1,110 @@
+{
+  "entries": [
+    {
+      "archivedAt": "2026-12-29T11:15:23+08:00",
+      "id": "native-system-service-integration",
+      "kind": "feat",
+      "path": "feat/2026-12-29-native-system-service-integration/change.md",
+      "sha256": "96ae7a602e65ebeaeaade03889a2d7792b0ed4ddcf13b82f4a8fea75de4226da"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:23+08:00",
+      "id": "native-system-service-integration",
+      "kind": "feat",
+      "path": "feat/2026-12-29-native-system-service-integration/deltas/architecture/winemu.md",
+      "sha256": "a9a83d26692e4886e2d710b51d81004d2401815c54042cd594c3d06911d4c090"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:23+08:00",
+      "id": "native-system-service-integration",
+      "kind": "feat",
+      "path": "feat/2026-12-29-native-system-service-integration/deltas/component/kernel-syscall.md",
+      "sha256": "3c3b206a1eda9b5ffe1c256b4e233a257708d8556bc4a6a3c7e573039f3e8d97"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:23+08:00",
+      "id": "native-system-service-integration",
+      "kind": "feat",
+      "path": "feat/2026-12-29-native-system-service-integration/deltas/test/native-system-service-integration.md",
+      "sha256": "54e5c6bcae62bcb4bb9446bc4406ecdcc9858290fef25a47ae6154885fcd2625"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:23+08:00",
+      "id": "native-system-service-integration",
+      "kind": "feat",
+      "path": "feat/2026-12-29-native-system-service-integration/meta-data.yaml",
+      "sha256": "a39bbc78888132b355353fdd0fc7b7975e8223dc485763a185bd5545efb25cf5"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:23+08:00",
+      "id": "native-system-service-integration",
+      "kind": "feat",
+      "path": "feat/2026-12-29-native-system-service-integration/tasks.md",
+      "sha256": "27516eca0d1039301d8469be41cbc06ce435eff1fc22b52c30d6d0661c3f143e"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:24+08:00",
+      "id": "guest-debugging",
+      "kind": "feat",
+      "path": "feat/2026-12-29-guest-debugging/change.md",
+      "sha256": "c79b3fc6809df1badd577dabf2bcfbd5bfcd95b05bb0e2cdf8eb4b47f57286b3"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:24+08:00",
+      "id": "guest-debugging",
+      "kind": "feat",
+      "path": "feat/2026-12-29-guest-debugging/deltas/architecture/winemu.md",
+      "sha256": "585bda4cfaba81d9ea779569497b180160a8e9535f5bc62a7536f37ee3e1ba04"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:24+08:00",
+      "id": "guest-debugging",
+      "kind": "feat",
+      "path": "feat/2026-12-29-guest-debugging/deltas/capability/guest-debugging.md",
+      "sha256": "6f8bf9e2f6a5f1d46d9ce25011cd8df0f4ddea58c5aca66e440ffd69b86da293"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:24+08:00",
+      "id": "guest-debugging",
+      "kind": "feat",
+      "path": "feat/2026-12-29-guest-debugging/meta-data.yaml",
+      "sha256": "6ea44af5910a7d39b845f83818a64bbfcb7c89383647420e4ddc88acd9f433d3"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:24+08:00",
+      "id": "guest-debugging",
+      "kind": "feat",
+      "path": "feat/2026-12-29-guest-debugging/tasks.md",
+      "sha256": "33a7ee3143a42b3ca9a7ce1e68cdffa91603ab3ab53765bc712ae2039bf4c0ee"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:25+08:00",
+      "id": "host-diagnostic-logging",
+      "kind": "feat",
+      "path": "feat/2026-12-29-host-diagnostic-logging/change.md",
+      "sha256": "fcdb40c69f959852d35733df59220d82afd10398df874bda2b18640cfcd63aeb"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:25+08:00",
+      "id": "host-diagnostic-logging",
+      "kind": "feat",
+      "path": "feat/2026-12-29-host-diagnostic-logging/deltas/capability/host-diagnostic-logging.md",
+      "sha256": "e9b290225cc46c96142bfe8c80e140a3a8d9269ea021ba15cf08f98e50d169c9"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:25+08:00",
+      "id": "host-diagnostic-logging",
+      "kind": "feat",
+      "path": "feat/2026-12-29-host-diagnostic-logging/meta-data.yaml",
+      "sha256": "d626e24995cbbcee28c7f1e710ffa9656cf88e8769528c98db9b22d2687996d4"
+    },
+    {
+      "archivedAt": "2026-12-29T11:15:25+08:00",
+      "id": "host-diagnostic-logging",
+      "kind": "feat",
+      "path": "feat/2026-12-29-host-diagnostic-logging/tasks.md",
+      "sha256": "651230faa9473e45c0eb04a4760f3e5fe8f20bf5928fcc21cd70eeab62041844"
+    }
+  ],
+  "version": 1
+}

@@ -558,7 +558,22 @@ impl GuestRuntime {
                 let name = module_name(
                     &self.string(self.win_arg(0)?, matches!(api, Builtin::LoadLibraryWide))?,
                 );
-                return self.dll_from_guest(&name);
+                return self.dll_from_guest(&name, false);
+            }
+            Builtin::LoadLibraryEx(wide) => {
+                const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0800;
+                const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000;
+                let flags = dword(self.win_arg(2)?);
+                if self.win_arg(1)? != 0
+                    || flags & !(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+                        != 0
+                {
+                    self.set_last_error(87)?;
+                    return Ok(Effect::Return(0));
+                }
+                let name = module_name(&self.string(self.win_arg(0)?, wide)?);
+                let system_only = flags == LOAD_LIBRARY_SEARCH_SYSTEM32;
+                return self.dll_from_guest(&name, system_only);
             }
             Builtin::ExitProcess => return Ok(Effect::ExitProcess(dword(self.win_arg(0)?))),
             Builtin::ExitThread => return Ok(Effect::ExitThread(dword(self.win_arg(0)?))),
@@ -579,6 +594,7 @@ impl GuestRuntime {
                         target: None,
                         deadline: (delay != u32::MAX)
                             .then(|| self.scheduler.clock + u64::from(delay)),
+                        at_win32_entry: true,
                     }))?;
                 }
                 return Ok(Effect::Continue);
@@ -586,6 +602,8 @@ impl GuestRuntime {
             Builtin::TickCount => self.scheduler.clock,
             Builtin::EnvironmentVariableAnsi => self.getenv(false)?,
             Builtin::EnvironmentVariableWide => self.getenv(true)?,
+            Builtin::EnvironmentBlock(wide) => self.environment_block(wide)?,
+            Builtin::FreeEnvironmentBlock(wide) => self.free_environment_block(wide)?,
             Builtin::SetEnvironmentVariableAnsi => self.setenv(false)?,
             Builtin::SetEnvironmentVariableWide => self.setenv(true)?,
             Builtin::CommandLineAnsi => self.command_line[0],
@@ -626,15 +644,19 @@ impl GuestRuntime {
     }
 
     /// 在当前 Windows 调用上下文内装载 DLL 并执行其初始化。
-    fn dll_from_guest(&mut self, name: &str) -> Result<Effect, Error> {
+    fn dll_from_guest(&mut self, name: &str, system_only: bool) -> Result<Effect, Error> {
         let host = self.apis.contract(name).unwrap_or(name).to_owned();
         if let Some(handle) = self.module_handle(&host) {
             return Ok(Effect::Return(handle));
         }
-        let mut dirs = self.dirs.clone();
-        if let Some(parent) = self
-            .modules
-            .main
+        let mut dirs = if system_only {
+            self.apis.native_system32.iter().cloned().collect()
+        } else {
+            self.dirs.clone()
+        };
+        if let Some(parent) = (!system_only)
+            .then_some(self.modules.main)
+            .flatten()
             .and_then(|base| self.modules.by_base(base))
             .and_then(|module| module.path.as_deref())
             .and_then(std::path::Path::parent)
@@ -755,6 +777,7 @@ impl GuestRuntime {
                 } else {
                     self.suspend(Some(Wait {
                         target: Some(id),
+                        at_win32_entry: true,
                         deadline: (timeout != u32::MAX)
                             .then(|| self.scheduler.clock + u64::from(timeout)),
                     }))?;
@@ -1371,6 +1394,37 @@ impl GuestRuntime {
         }
         self.cpu.write(self.win_arg(1)?, &bytes)?;
         Ok(count - 1)
+    }
+
+    /// 以当前 guest 环境生成独立的双 NUL 结尾块。
+    fn environment_block(&mut self, wide: bool) -> Result<u64, Error> {
+        let mut entries = String::new();
+        for (name, value) in &self.environment {
+            entries.push_str(name);
+            entries.push('=');
+            entries.push_str(value);
+            entries.push('\0');
+        }
+        if entries.is_empty() {
+            entries.push('\0');
+        }
+        let bytes = text_bytes(&entries, wide);
+        let address = self.allocate(bytes.len() as u64, Protection::ReadWrite)?;
+        self.cpu.write(address, &bytes)?;
+        self.environment_blocks.insert(address, wide);
+        Ok(address)
+    }
+
+    /// 释放由对应 A/W 环境块入口返回的快照。
+    fn free_environment_block(&mut self, wide: bool) -> Result<u64, Error> {
+        let address = self.win_arg(0)?;
+        if self.environment_blocks.get(&address) != Some(&wide) {
+            self.set_last_error(87)?;
+            return Ok(0);
+        }
+        self.release(address)?;
+        self.environment_blocks.remove(&address);
+        Ok(1)
     }
 
     /// 将 SetEnvironmentVariableA/W 写入独立 guest 环境。

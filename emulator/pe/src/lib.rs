@@ -116,8 +116,29 @@ pub struct Image {
     pub imports: Vec<Import>,
     pub tls: Option<Tls>,
     pub exports: BTreeMap<Symbol, Export>,
+    pub functions: Vec<RuntimeFunction>,
     /// 有重定位目录时记录所有 DIR64 槽，空目录与目录缺失有不同含义。
     pub relocations: Option<Vec<u32>>,
+}
+
+/// PE 异常目录中的 Windows x64 运行时函数范围。
+#[derive(Clone, Copy, Debug)]
+pub struct RuntimeFunction {
+    pub start: u32,
+    pub end: u32,
+    pub unwind: u32,
+}
+
+impl RuntimeFunction {
+    /// 解析异常目录条目和链式 unwind 条目使用的相同格式。
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Some(Self {
+            start: u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?),
+            end: u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?),
+            unwind: u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?),
+        })
+    }
 }
 
 impl Image {
@@ -236,10 +257,29 @@ impl Image {
             imports: Vec::new(),
             tls: None,
             exports: BTreeMap::new(),
+            functions: Vec::new(),
             relocations: None,
         };
         image.read_tables(&file, bytes)?;
         image.read_tls(&file, bytes)?;
+        if let Some(directory) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+            let rva = directory.virtual_address.get(LE);
+            let length = directory.size.get(LE) as usize;
+            if let Some(data) = image
+                .file_bytes(rva)
+                .ok()
+                .and_then(|data| data.get(..length))
+            {
+                image.functions = data
+                    .chunks_exact(12)
+                    .filter_map(RuntimeFunction::from_bytes)
+                    .filter(|entry| {
+                        entry.start < entry.end && entry.end <= size && entry.unwind < size
+                    })
+                    .collect();
+                image.functions.sort_unstable_by_key(|entry| entry.start);
+            }
+        }
         Ok(image)
     }
 

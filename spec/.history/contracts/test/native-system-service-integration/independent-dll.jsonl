@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2026-12-29 11:15:23+08:00", "changeId": "native-system-service-integration", "source": "sync", "title": "公开 DLL 验证", "content": "选择官方发布的 x64 DLL，以公开接口和固定输入验证 PE 装载及调用。记录资产来源与版本、执行结果和未支持依赖。日常 fixture 验收可离线执行。", "historyId": "1c2abe333fa342a69aa7cb34d14ad407"}

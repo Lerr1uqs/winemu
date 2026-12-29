@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2026-12-29 11:15:25+08:00", "changeId": "host-diagnostic-logging", "source": "sync", "title": "文件轮转与保留", "content": "日志文件支持重复指定按大小或时间的轮转条件，任一条件触发即轮转。支持按文件年龄或数量清理历史记录。未配置轮转时追加，未配置保留时保留历史。原生扩展的 `strip-native-debug-logs` feature 裁剪 Rust 的 debug 和 trace，Python 的运行时阈值仍可独立控制。", "historyId": "2f5f3cf4ead248fcbdca755f61d1aadb"}

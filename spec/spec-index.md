@@ -7,6 +7,15 @@
 - [`thread`](specs/architecture/thread/spec.md) — Win32 线程入口、guest 线程数据结构、调度与上下文恢复
 - [`winemu`](specs/architecture/winemu/spec.md) — WinEmu 的用户侧、Guest 用户态、Windows 内核与执行后端
 
+## Capability
+
+- [`guest-debugging`](specs/capability/guest-debugging/spec.md)
+- [`host-diagnostic-logging`](specs/capability/host-diagnostic-logging/spec.md)
+
 ## Component
 
 - [`kernel-syscall`](specs/component/kernel-syscall/spec.md) — Windows x64 guest syscall 的 ABI、分派与内核服务边界
+
+## Test
+
+- [`native-system-service-integration`](specs/test/native-system-service-integration/spec.md)

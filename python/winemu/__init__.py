@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Literal, TypeAlias
 from uuid import UUID
 
-from ._winemu import EventRecord, Instruction, Module, NativeRuntime, StopKind, WinEmuError
+from ._debug import DebugSession, DebugStop, GuestSnapshot, MemoryAccess, StackFrame
+from ._winemu import EventRecord, Instruction, Module, NativeRuntime, Stop, StopKind, WinEmuError
 from .certificates import Certificates
 from .com import ComServers, GuidProvider
 from .dxgi import DxgiInventory
@@ -135,6 +136,10 @@ class CallContext:
         """读取当前停点的通用寄存器。"""
         return self._native.register(register)
 
+    def snapshot(self) -> GuestSnapshot:
+        """读取当前回调的 guest 寄存器与调用栈。"""
+        return GuestSnapshot.from_native(self._native.debug_snapshot())
+
     def read(self, address: int, size: int) -> bytes:
         """读取 guest 字节。"""
         return self._native.read(address, size)
@@ -245,7 +250,7 @@ class Emulator:
         self._setup_devices: SetupDevices | None = None
         self._tpm: TpmInventory | None = None
         self._wmi: WmiInventory | None = None
-        self._breakpoints: dict[int, BreakHook] = {}
+        self._breakpoints: dict[int, BreakHook | None] = {}
         self.interceptor = Interceptor(self._native)
         for directory in dll_dirs:
             self._native.add_dll_directory(Path(directory))
@@ -305,6 +310,16 @@ class Emulator:
         """按 Microsoft x64 ABI 调用整数或指针签名的函数。"""
         self._native.start_call(address, args, budget)
         return self._drive()
+
+    def debug_call(self, address: int, *args: int, budget: int = DEFAULT_BUDGET) -> DebugSession:
+        """准备一次暂停在入口的函数调用。"""
+        self._native.start_call(address, args, budget)
+        return DebugSession(self, self._native)
+
+    def debug_run(self, module: Module, *, budget: int = DEFAULT_BUDGET) -> DebugSession:
+        """以可调试会话启动 guest EXE。"""
+        self._native.start_exe(module.base, budget)
+        return DebugSession(self, self._native)
 
     def hook_api(self, library: str, symbol: Symbol) -> Callable[[ApiHook], ApiHook]:
         """注册 API 替代实现。真实 DLL 的导入在装载时绑定到已注册 hook。"""
@@ -407,12 +422,30 @@ class Emulator:
         self._command = callback
         return callback
 
-    def breakpoint(self, address: int, callback: BreakHook) -> None:
+    def breakpoint(self, address: int, callback: BreakHook | None = None) -> None:
         """在执行指定 guest 指令前调用脚本。"""
         if address <= 0:
             raise ValueError("breakpoint address must be positive")
         self._native.breakpoint(address)
         self._breakpoints[address] = callback
+
+    def remove_breakpoint(self, address: int) -> bool:
+        """移除 SDK 断点并报告是否找到对应地址。"""
+        if address not in self._breakpoints:
+            return False
+        self._native.remove_breakpoint(address)
+        del self._breakpoints[address]
+        return True
+
+    def watchpoint(
+        self, address: int, size: int, *, read: bool = True, write: bool = True,
+    ) -> int:
+        """监控调试会话中 guest 指令读取或写入的地址范围。"""
+        return self._native.watchpoint(address, size, read, write)
+
+    def remove_watchpoint(self, identifier: int) -> bool:
+        """注销内存监视并报告是否找到对应编号。"""
+        return self._native.remove_watchpoint(identifier)
 
     def allocate(self, size: int, protection: Protection = Protection.READ_WRITE) -> int:
         """分配 guest 缓冲区并返回基址。"""
@@ -498,7 +531,6 @@ class Emulator:
 
     def _drive(self, *, allow_exit: bool = False) -> int:
         """把 Rust 产生的停点路由到 Python，回调结束后恢复 guest。"""
-        context = CallContext(self._native, self._invoke_nested)
         try:
             while True:
                 stop = self._native.advance()
@@ -508,25 +540,44 @@ class Emulator:
                     if allow_exit:
                         return stop.value
                     raise ProcessExited(stop.value)
-                if stop.kind == StopKind.Breakpoint:
-                    self._breakpoints[stop.value](context)
-                elif stop.kind == StopKind.Api:
-                    self._native.complete_callback(self._apis[stop.value](context))
-                elif stop.kind == StopKind.Command:
-                    if self._command is None:
-                        raise WinEmuError("Win32 命令需要显式注册 guest 命令拦截器")
-                    result = self._command(CommandRequest(*self._native.command()))
-                    self._native.complete_command(result.exit_code, result.stdout, result.stderr, result.error_code)
-                else:
-                    value = self.interceptor._call(stop.value, stop.kind == StopKind.Enter, context)
-                    self._native.complete_callback(value)
-        except BaseException:
+                self._dispatch_callback(stop)
+        except BaseException as error:
+            self._capture_callback_failure(error)
             self._native.cancel()
             raise
+
+    def _dispatch_callback(self, stop: Stop) -> None:
+        """让普通执行和调试执行共享断点、API 和 Interceptor 回调。"""
+        context = CallContext(self._native, self._invoke_nested)
+        if stop.kind == StopKind.Breakpoint:
+            callback = self._breakpoints.get(stop.value)
+            if callback is not None:
+                callback(context)
+        elif stop.kind == StopKind.Api:
+            self._native.complete_callback(self._apis[stop.value](context))
+        elif stop.kind == StopKind.Command:
+            if self._command is None:
+                raise WinEmuError("Win32 命令需要显式注册 guest 命令拦截器")
+            result = self._command(CommandRequest(*self._native.command()))
+            self._native.complete_command(
+                result.exit_code, result.stdout, result.stderr, result.error_code,
+            )
+        else:
+            value = self.interceptor._call(stop.value, stop.kind == StopKind.Enter, context)
+            self._native.complete_callback(value)
+
+    def _capture_callback_failure(self, error: BaseException) -> None:
+        """脚本回调异常也携带当前 guest 现场，并保留原始异常。"""
+        if not hasattr(error, "guest_snapshot"):
+            try:
+                setattr(error, "guest_snapshot", self._native.debug_snapshot())
+            except (AttributeError, WinEmuError):
+                pass
 
 
 __all__ = [
     "CallContext", "CommandRequest", "CommandResult", "Emulator", "EventLogEntry", "EventRecord", "Hive", "Instruction",
     "Interceptor", "InventoryConfig", "Module", "ProcessExited", "Protection", "RegistryType", "Service", "Trace",
     "VirtualProcess", "WinEmuError",
+    "DebugSession", "DebugStop", "GuestSnapshot", "MemoryAccess", "StackFrame",
 ]

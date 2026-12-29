@@ -5,7 +5,8 @@ from pathlib import Path
 import click
 
 from winemu import Emulator, WinEmuError
-from winemu._cli import echo_api, write_json_report
+from winemu._diagnostics import diagnostic_options
+from winemu._cli import echo_api, report_failure, write_json_report
 from winemu._native_heap import heap_evidence
 from winemu.system_libraries import AssetError, configured_system32
 
@@ -32,6 +33,7 @@ DEFAULT_REPORT = ROOT / "build" / "reports" / "native-heap.json"
     help="指定 JSON 报告路径",
 )
 @click.option("-m", "--human", is_flag=True, help="在终端显示带颜色的结果")
+@diagnostic_options(DEFAULT_REPORT)
 def main(system32: Path | None, exe: Path, report: Path | None, human: bool) -> None:
     """运行 fixture 并检查真实 ntdll 堆入口和 syscall 执行记录。"""
     if not exe.is_file():
@@ -52,6 +54,7 @@ def main(system32: Path | None, exe: Path, report: Path | None, human: bool) -> 
             status = emu.run(fixture)
         events, dropped = emu.take_events()
     except (AssetError, OSError, ValueError, WinEmuError) as error:
+        report_failure(error, report if human else (report or DEFAULT_REPORT), human=human)
         raise click.ClickException(str(error)) from error
 
     evidence = heap_evidence(emu, trace.instructions, events, asset)

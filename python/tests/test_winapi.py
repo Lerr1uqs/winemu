@@ -8,7 +8,7 @@ from struct import pack, unpack
 
 import pytest
 
-from winemu import CallContext, Emulator, Hive, InventoryConfig, ProcessExited, Protection, VirtualProcess, WinEmuError
+from winemu import CallContext, Emulator, GuestSnapshot, Hive, InventoryConfig, ProcessExited, Protection, VirtualProcess, WinEmuError
 from winemu._native_heap import heap_evidence
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -327,7 +327,108 @@ def test_native_windows_heap_uses_real_code_and_syscalls(pe_images: Path) -> Non
         for service in evidence["syscalls"]
     )
     with pytest.raises(WinEmuError, match=r"未支持的系统服务 .*RIP="):
-        emu.call(emu.resolve(ntdll, "NtYieldExecution"))
+        emu.call(emu.resolve(ntdll, "NtTestAlert"))
+
+
+@pytest.fixture
+def native_integration(pe_images: Path) -> tuple[Emulator, Path]:
+    """[TEST] 为集成 DLL 准备同一版本的真实 dll 和 guest 资源。"""
+    path = os.environ.get("WINEMU_SYSTEM32")
+    if path is None:
+        pytest.skip("需要支持原生堆的 Windows x64 System32")
+    emu = Emulator()
+    try:
+        emu.enable_native_heap(path)
+    except (OSError, ValueError) as error:
+        if "CodeView 身份" in str(error) or "缺少" in str(error):
+            pytest.skip(str(error))
+        raise
+    emu.mount_file(r"C:\winemu-integration.bin", b"abcde")
+    emu.set_registry(Hive.LOCAL_MACHINE, r"Software\WinEmu\Integration", "Value", 19)
+    return emu, pe_images / "native_integration.dll"
+
+
+def test_native_integration_services(native_integration: tuple[Emulator, Path]) -> None:
+    """[TEST] 从真实 DLL 验证跨组件原生服务和 Win32 状态共享。"""
+    emu, path = native_integration
+    dll = emu.load(path)
+    emu.take_events()
+    for export in ("TestMemory", "TestSystem", "TestRegistry", "TestFiles", "TestClock", "TestThread"):
+        assert emu.call(emu.resolve(dll, export)) == 0, export
+    events, dropped = emu.take_events()
+    assert dropped == 0
+    services = {event.name for event in events if event.kind == "syscall"}
+    expected = {
+        "NtAllocateVirtualMemory", "NtAllocateVirtualMemoryEx", "NtFreeVirtualMemory",
+        "NtProtectVirtualMemory", "NtQuerySystemInformation", "NtQueryInformationProcess",
+        "NtOpenKey", "NtQueryValueKey", "NtSetValueKey", "NtOpenFile", "NtCreateFile",
+        "NtReadFile", "NtQueryInformationFile", "NtClose", "NtQueryPerformanceCounter",
+        "NtDelayExecution", "NtYieldExecution", "NtQueryVolumeInformationFile",
+        "NtQueryVirtualMemory", "NtFlushInstructionCache", "NtQueryAttributesFile",
+        "NtQueryFullAttributesFile",
+    }
+    assert services == expected
+    assert any(event.kind == "thread_switched" for event in events)
+    scratch = emu.allocate(4096)
+    emu.write(scratch, b"Software\\WinEmu\\Integration\0")
+    emu.write(scratch + 128, b"Value\0")
+    open_key = emu.resolve("advapi32.dll", "RegOpenKeyExA")
+    query = emu.resolve("advapi32.dll", "RegQueryValueExA")
+    assert emu.call(open_key, Hive.LOCAL_MACHINE, scratch, 0, 1, scratch + 256) == 0
+    handle = unpack("<Q", emu.read(scratch + 256, 8))[0]
+    emu.write(scratch + 272, pack("<I", 4))
+    assert emu.call(query, handle, scratch + 128, 0, 0, scratch + 280, scratch + 272) == 0
+    assert emu.read(scratch + 280, 4) == pack("<I", 27)
+
+
+def test_guest_debug_control_and_unwind(native_integration: tuple[Emulator, Path]) -> None:
+    """[TEST] 断点、单步、watchpoint 与访问异常使用同一个调试现场。"""
+    emu, path = native_integration
+    dll = emu.load(path)
+    entry, leaf = (emu.resolve(dll, symbol) for symbol in ("DebugEntry", "DebugLeaf"))
+    address = emu.allocate(4096)
+    callback_frames: list[str | None] = []
+
+    def at_leaf(context: CallContext) -> None:
+        """记录断点回调观察到的真实 Windows x64 调用帧。"""
+        callback_frames.extend(frame.symbol for frame in context.snapshot().frames)
+
+    emu.breakpoint(leaf, at_leaf)
+    watch = emu.watchpoint(address, 8)
+    session = emu.debug_call(entry, address)
+    assert session.stop.reason == "entry"
+    assert session.stop.snapshot is not None and session.stop.snapshot.registers["rip"] == entry
+    session.request_pause()
+    assert session.continue_().reason == "pause"
+    stepped = session.step()
+    assert stepped.reason == "step"
+    assert stepped.snapshot is not None and stepped.snapshot.registers["rip"] > entry
+    assert session.continue_().reason == "breakpoint"
+    assert callback_frames == ["DebugLeaf", "DebugEntry"]
+    assert emu.remove_breakpoint(leaf)
+    assert not emu.remove_breakpoint(leaf)
+    read = session.continue_()
+    assert read.reason == "watchpoint" and read.access is not None
+    assert (read.access.kind, read.access.address, read.access.pc, read.access.size) == (
+        "read", address, leaf, 8,
+    )
+    write = session.continue_()
+    assert write.reason == "watchpoint" and write.access is not None
+    assert (write.access.kind, write.access.address, write.access.size) == ("write", address, 8)
+    assert emu.read(address, 8) == pack("<Q", 1)
+    assert emu.remove_watchpoint(watch)
+    assert not emu.remove_watchpoint(watch)
+    assert session.continue_().result == 7
+    assert emu.debug_call(entry, address).continue_().result == 8
+
+    with pytest.raises(WinEmuError, match="READ_UNMAPPED") as caught:
+        emu.call(entry, 0)
+    snapshot = GuestSnapshot.from_error(caught.value)
+    assert snapshot is not None and snapshot.access is not None
+    assert snapshot.access.address == 0 and snapshot.access.kind == "read"
+    assert snapshot.registers["rip"] == leaf and snapshot.thread == 4243
+    assert [frame.symbol for frame in snapshot.frames] == ["DebugLeaf", "DebugEntry"]
+    assert snapshot.unwind_end == "guest_entry"
 
 
 def test_init_once_parks_worker_and_retries_failed_owner(pe_images: Path) -> None:

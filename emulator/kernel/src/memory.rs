@@ -73,6 +73,27 @@ impl From<Protection> for Prot {
 struct Allocation {
     size: u64,
     pages: Vec<Option<Protection>>,
+    initial: Protection,
+}
+
+/// Windows 虚拟地址预留和初始提交的设置。
+#[derive(Clone, Copy)]
+pub(crate) struct Reservation {
+    pub address: u64,
+    pub size: u64,
+    pub protection: Protection,
+    pub commit: bool,
+    pub alignment: u64,
+    pub top_down: bool,
+}
+
+/// NtQueryVirtualMemory 查询到的页账本区间。
+pub(crate) struct Region {
+    pub allocation: Option<u64>,
+    pub size: u64,
+    pub initial: Option<Protection>,
+    pub current: Option<Protection>,
+    pub image: bool,
 }
 
 pub struct Memory {
@@ -120,19 +141,33 @@ impl Memory {
         size: u64,
         protection: Option<Protection>,
     ) -> Result<u64, Error> {
-        self.reserve_aligned(cpu, address, size, protection, PAGE_SIZE, false)
+        self.reserve_aligned(
+            cpu,
+            Reservation {
+                address,
+                size,
+                protection: protection.unwrap_or(Protection::None),
+                commit: protection.is_some(),
+                alignment: PAGE_SIZE,
+                top_down: false,
+            },
+        )
     }
 
     /// 为 NT 虚拟内存服务按指定分配粒度选择预留基址。
     pub(crate) fn reserve_aligned(
         &mut self,
         cpu: &mut Machine,
-        address: u64,
-        size: u64,
-        protection: Option<Protection>,
-        alignment: u64,
-        top_down: bool,
+        request: Reservation,
     ) -> Result<u64, Error> {
+        let Reservation {
+            address,
+            size,
+            protection,
+            commit,
+            alignment,
+            top_down,
+        } = request;
         if size == 0 || size > self.limit - SCRATCH_BASE {
             return Err(Error::MemoryRequest);
         }
@@ -167,7 +202,7 @@ impl Memory {
             return Err(Error::MemoryRequest);
         }
         // 预留只登记地址区间。真实堆会预留数 GiB，实际 backing 在提交时才分配。
-        if let Some(protection) = protection {
+        if commit {
             if size > GUEST_MEMORY_CAPACITY - self.committed {
                 return Err(Error::MemoryRequest);
             }
@@ -178,10 +213,54 @@ impl Memory {
             base,
             Allocation {
                 size,
-                pages: vec![protection; (size / PAGE_SIZE) as usize],
+                pages: vec![commit.then_some(protection); (size / PAGE_SIZE) as usize],
+                initial: protection,
             },
         );
         Ok(base)
+    }
+
+    /// 返回从查询页到属性变更处的连续区间，包含预留区及 PE 映射。
+    pub(crate) fn query(
+        &self,
+        cpu: &Machine,
+        address: u64,
+        image_base: Option<u64>,
+    ) -> Result<Region, Error> {
+        if let Some((&base, allocation)) = self
+            .allocations
+            .range(..=address)
+            .next_back()
+            .filter(|(base, allocation)| address < **base + allocation.size)
+        {
+            let index = ((address - base) / PAGE_SIZE) as usize;
+            let current = allocation.pages[index];
+            let count = allocation.pages[index..]
+                .iter()
+                .take_while(|page| **page == current)
+                .count();
+            return Ok(Region {
+                allocation: Some(base),
+                size: count as u64 * PAGE_SIZE,
+                initial: Some(allocation.initial),
+                current,
+                image: false,
+            });
+        }
+        let (current, end) = cpu.mapping_at(address)?;
+        let next_allocation = self
+            .allocations
+            .range(address..)
+            .next()
+            .map_or(SCRATCH_END, |(&base, _)| base);
+        let current = current.map(Protection::from);
+        Ok(Region {
+            allocation: image_base.or_else(|| current.map(|_| address)),
+            size: end.min(next_allocation).min(SCRATCH_END) - address,
+            initial: current,
+            current,
+            image: image_base.is_some(),
+        })
     }
 
     /// 修改分配范围内的已提交页，或提交预留页。
@@ -290,6 +369,7 @@ impl Memory {
         let tail = (size < region.size).then(|| Allocation {
             size: region.size - size,
             pages: region.pages.split_off(count),
+            initial: region.initial,
         });
         self.allocations.remove(&address);
         if let Some(tail) = tail {
@@ -406,7 +486,17 @@ mod tests {
         let alignment = 0x1_0000;
         let size = 4 * GUEST_MEMORY_CAPACITY;
         let base = memory
-            .reserve_aligned(&mut machine, 0, size, None, alignment, true)
+            .reserve_aligned(
+                &mut machine,
+                Reservation {
+                    address: 0,
+                    size,
+                    protection: Protection::None,
+                    commit: false,
+                    alignment,
+                    top_down: true,
+                },
+            )
             .unwrap();
         assert_eq!(base, SCRATCH_END - size);
         assert_eq!(memory.usage().committed, 0);

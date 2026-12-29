@@ -2,6 +2,7 @@
 
 mod abi;
 mod command;
+mod debug;
 mod init_once;
 mod loader;
 mod native_heap;
@@ -23,13 +24,14 @@ use winemu_kernel::{
     PEB_ADDRESS, Process, ProcessMemory, TEB_ADDRESS, THREAD_ID, ThreadArgs,
     memory::Memory,
     registry,
-    syscall::{Dispatch, SyscallTable},
+    syscall::{Action, Dispatch, Environment, SyscallTable},
 };
 use winemu_pe::{Image, PAGE_SIZE};
 
 pub use command::{CommandOutput, CommandRequest};
+pub use debug::{DebugSnapshot, StackFrame};
 pub use loader::Module;
-pub use winemu_backend_unicorn::{Instruction, Register};
+pub use winemu_backend_unicorn::{Instruction, MemoryAccess, Register};
 pub use winemu_kernel::memory::Protection;
 pub use winemu_kernel::processes::VirtualProcess;
 pub use winemu_kernel::registry::Value as RegistryValue;
@@ -136,6 +138,8 @@ pub enum Event {
     Breakpoint(u64),
     InterceptorEnter(u64),
     InterceptorLeave(u64),
+    DebugLimit(u64),
+    Watchpoint(MemoryAccess),
 }
 
 /// 独立于脚本停点的可采集结构化事件。
@@ -265,6 +269,7 @@ pub struct GuestRuntime {
     once_owners: BTreeMap<u64, u32>,
     pending_command: Option<command::PendingCommand>,
     environment: BTreeMap<String, String>,
+    environment_blocks: BTreeMap<u64, bool>,
     command_line: [u64; 2],
     command_line_set: bool,
 }
@@ -311,6 +316,7 @@ impl GuestRuntime {
             once_owners: BTreeMap::new(),
             pending_command: None,
             environment: BTreeMap::new(),
+            environment_blocks: BTreeMap::new(),
             command_line: [0; 2],
             command_line_set: false,
         };
@@ -468,6 +474,41 @@ impl GuestRuntime {
     /// 设置指令前置断点。
     pub fn breakpoint(&mut self, address: u64) {
         self.cpu.breakpoint(address);
+    }
+
+    /// 移除脚本断点，函数 Interceptor 仍保有自己的入口停点。
+    pub fn remove_breakpoint(&mut self, address: u64) {
+        if !self.interceptors.contains_key(&address) {
+            self.cpu.remove_breakpoint(address);
+        }
+    }
+
+    /// 为调试会话注册 guest 地址范围监视。
+    pub fn watchpoint(
+        &mut self,
+        address: u64,
+        size: u64,
+        read: bool,
+        write: bool,
+    ) -> Result<u64, Error> {
+        let end = address
+            .checked_add(size)
+            .filter(|end| *end > address && (read || write))
+            .ok_or(Error::Input("watchpoint 需要有效的地址范围和读写模式"))?;
+        Ok(self.cpu.watchpoint(address..end, read, write)?)
+    }
+
+    /// 关闭指定的内存监视。
+    pub fn remove_watchpoint(&mut self, id: u64) -> Result<bool, Error> {
+        Ok(self.cpu.remove_watchpoint(id)?)
+    }
+
+    /// 执行调试时间片。切回 Python 检查请求时不推进 guest 虚拟时间。
+    pub fn advance_debug(&mut self, step: bool) -> Result<Event, Error> {
+        self.cpu.set_debug_limit(Some(if step { 1 } else { 4096 }));
+        let result = self.advance();
+        self.cpu.set_debug_limit(None);
+        result
     }
 
     /// 拦截原生函数入口和返回，可以选择替换执行。
@@ -701,7 +742,8 @@ impl GuestRuntime {
             Phase::Running | Phase::Breakpoint => self.phase = Phase::Running,
         }
         let result = self.drive();
-        if result.is_err() {
+        if let Err(error) = &result {
+            log::error!(target: "winemu.native.runtime", "guest thread {}: {error}", self.thread());
             self.phase = Phase::Exited;
         }
         result
@@ -715,15 +757,46 @@ impl GuestRuntime {
         match table.dispatch(
             address,
             &mut self.cpu,
-            &mut self.memory,
-            &mut self.registry,
-            &|start, end| self.modules.contains_range(start, end),
+            Environment {
+                memory: &mut self.memory,
+                registry: &mut self.registry,
+                files: &mut self.files,
+                processes: &mut self.processes,
+                contains_image: &|start, end| self.modules.contains_range(start, end),
+                image_base: &|address| self.modules.image_base(address),
+                clock_ms: self.scheduler.clock,
+                has_ready_thread: self.scheduler.can_yield(),
+                close_thread: &mut |handle| {
+                    if let Some(id) = self.scheduler.thread_from_handle(handle) {
+                        self.scheduler.close(id);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            },
         )? {
-            Dispatch::Completed { service, status } => self.record(GuestEvent::Syscall {
-                address,
+            Dispatch::Completed {
                 service,
                 status,
-            }),
+                action,
+            } => {
+                log::debug!(target: "winemu.native.syscall", "{service} returned {status:#010x}");
+                self.record(GuestEvent::Syscall {
+                    address,
+                    service,
+                    status,
+                });
+                match action {
+                    Action::Continue => {}
+                    Action::Yield => self.suspend(None)?,
+                    Action::WaitUntil(deadline) => self.suspend(Some(scheduler::Wait {
+                        target: None,
+                        deadline: Some(deadline),
+                        at_win32_entry: false,
+                    }))?,
+                }
+            }
             Dispatch::Unsupported { number } => {
                 return Err(Error::NativeSyscall {
                     pc: address,
@@ -738,6 +811,9 @@ impl GuestRuntime {
     /// 派发机器停点，共享一次根调用的指令预算。
     fn drive(&mut self) -> Result<Event, Error> {
         loop {
+            if let Some(table) = &mut self.syscalls {
+                table.update_clock(&mut self.cpu, self.scheduler.clock)?;
+            }
             let thread = self.scheduler.current;
             if self.thread_start.remove(&thread) {
                 let calls = self.notifications(&self.initialized, 2);
@@ -802,6 +878,14 @@ impl GuestRuntime {
                     self.phase = Phase::Breakpoint;
                     self.record(GuestEvent::Breakpoint(address));
                     return Ok(Event::Breakpoint(address));
+                }
+                Stop::DebugLimit(address) => {
+                    self.phase = Phase::Breakpoint;
+                    return Ok(Event::DebugLimit(address));
+                }
+                Stop::Watchpoint(access) => {
+                    self.phase = Phase::Breakpoint;
+                    return Ok(Event::Watchpoint(access));
                 }
                 Stop::Timeslice => {
                     self.scheduler.clock += 1;

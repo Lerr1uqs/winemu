@@ -105,6 +105,11 @@ impl Registry {
         Ok(())
     }
 
+    /// NtClose 关闭实际打开的键句柄，预定义 HKEY 由 Win32 入口解释。
+    pub(crate) fn close_native(&mut self, handle: u64) -> bool {
+        self.handles.remove(&handle).is_some()
+    }
+
     /// 在执行脚本前预置注册表值。
     pub fn seed(&mut self, root: u32, key: &str, name: &str, value: Value) -> Result<(), u32> {
         let (handle, _) = self.open(u64::from(root), key, true)?;

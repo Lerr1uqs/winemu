@@ -1,0 +1,31 @@
+id: native-system-service-integration
+title: Native System Service Integration
+kind: feat
+priority: P2
+createdAt: '2026-12-29T10:44:37+08:00'
+updatedAt: '2026-12-29T11:15:23+08:00'
+affects:
+- type: component
+  id: kernel-syscall
+  change: modify
+- type: test
+  id: native-system-service-integration
+  change: create
+- type: architecture
+  id: winemu
+  change: modify
+baseVersions:
+  architecture:winemu:kernel-components: 
+    ff3cece170ecbd811206eec72a5980a878af58ae42c424d29c19ff0f23a34ce6
+  architecture:winemu:layers: 
+    3c2462629562ef359c092e9ed843a41036ef3e8ec720fad79fc868551e8f0405
+sync:
+  appliedAt: '2026-12-29T11:15:23+08:00'
+  deltaHashes:
+    architecture/winemu.md: 
+      a9a83d26692e4886e2d710b51d81004d2401815c54042cd594c3d06911d4c090
+    component/kernel-syscall.md: 
+      3c3b206a1eda9b5ffe1c256b4e233a257708d8556bc4a6a3c7e573039f3e8d97
+    test/native-system-service-integration.md: 
+      54e5c6bcae62bcb4bb9446bc4406ecdcc9858290fef25a47ae6154885fcd2625
+  historyId: 1c2abe333fa342a69aa7cb34d14ad407

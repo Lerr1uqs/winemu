@@ -1,15 +1,17 @@
 //! 绑定 guest ntdll 的系统服务号，处理 Windows x64 syscall ABI。
 
+mod file;
 mod memory;
 mod process;
 mod registry;
 mod system;
+mod time;
 
 use std::collections::BTreeMap;
 use winemu_backend_unicorn::{Machine, Prot, Register};
 use winemu_pe::PAGE_SIZE;
 
-use crate::{Error, memory::Memory, registry::Registry};
+use crate::{Error, files::Files, memory::Memory, processes::Processes, registry::Registry};
 
 const KUSER_SHARED_DATA: u64 = 0x7ffe_0000;
 const ALLOCATION_GRANULARITY: u64 = 0x1_0000;
@@ -19,25 +21,58 @@ const INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
 const ACCESS_VIOLATION: u32 = 0xc000_0005;
 const INVALID_HANDLE: u32 = 0xc000_0008;
 const INVALID_PARAMETER: u32 = 0xc000_000d;
+const OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
+const OBJECT_PATH_NOT_FOUND: u32 = 0xc000_003a;
+const NO_YIELD_PERFORMED: u32 = 0x4000_0024;
 
 /// 由服务号选中的 Windows 原生系统服务。
 #[derive(Clone, Copy)]
 enum NativeSystemService {
     Memory(memory::Operation),
     QuerySystem,
+    QueryMemory,
+    FlushInstructions,
     QueryProcess,
     OpenKey,
+    QueryValueKey,
+    SetValueKey,
+    OpenFile,
+    CreateFile,
+    ReadFile,
+    QueryFile,
+    QueryVolume,
+    FileAttributes,
+    FullFileAttributes,
+    Close,
+    QueryCounter,
+    Delay,
+    Yield,
 }
 
 impl NativeSystemService {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 22] = [
         Self::Memory(memory::Operation::Allocate),
         Self::Memory(memory::Operation::AllocateEx),
         Self::Memory(memory::Operation::Free),
         Self::Memory(memory::Operation::Protect),
         Self::QuerySystem,
+        Self::QueryMemory,
+        Self::FlushInstructions,
         Self::QueryProcess,
         Self::OpenKey,
+        Self::QueryValueKey,
+        Self::SetValueKey,
+        Self::OpenFile,
+        Self::CreateFile,
+        Self::ReadFile,
+        Self::QueryFile,
+        Self::QueryVolume,
+        Self::FileAttributes,
+        Self::FullFileAttributes,
+        Self::Close,
+        Self::QueryCounter,
+        Self::Delay,
+        Self::Yield,
     ];
 
     /// 返回可由实际 ntdll 导出定位的服务名。
@@ -45,19 +80,63 @@ impl NativeSystemService {
         match self {
             Self::Memory(operation) => operation.name(),
             Self::QuerySystem => "NtQuerySystemInformation",
+            Self::QueryMemory => "NtQueryVirtualMemory",
+            Self::FlushInstructions => "NtFlushInstructionCache",
             Self::QueryProcess => "NtQueryInformationProcess",
             Self::OpenKey => "NtOpenKey",
+            Self::QueryValueKey => "NtQueryValueKey",
+            Self::SetValueKey => "NtSetValueKey",
+            Self::OpenFile => "NtOpenFile",
+            Self::CreateFile => "NtCreateFile",
+            Self::ReadFile => "NtReadFile",
+            Self::QueryFile => "NtQueryInformationFile",
+            Self::QueryVolume => "NtQueryVolumeInformationFile",
+            Self::FileAttributes => "NtQueryAttributesFile",
+            Self::FullFileAttributes => "NtQueryFullAttributesFile",
+            Self::Close => "NtClose",
+            Self::QueryCounter => "NtQueryPerformanceCounter",
+            Self::Delay => "NtDelayExecution",
+            Self::Yield => "NtYieldExecution",
         }
     }
 }
 
 /// 当前 guest 在实际 ntdll 导出上绑定的系统服务表。
-pub struct SyscallTable(BTreeMap<u32, NativeSystemService>);
+pub struct SyscallTable {
+    services: BTreeMap<u32, NativeSystemService>,
+    clock_ms: u64,
+}
+
+/// 单次系统调用使用的 guest 对象和调度信息。
+pub struct Environment<'a> {
+    pub memory: &'a mut Memory,
+    pub registry: &'a mut Registry,
+    pub files: &'a mut Files,
+    pub processes: &'a mut Processes,
+    pub contains_image: &'a dyn Fn(u64, u64) -> bool,
+    pub image_base: &'a dyn Fn(u64) -> Option<u64>,
+    pub clock_ms: u64,
+    pub has_ready_thread: bool,
+    pub close_thread: &'a mut dyn FnMut(u64) -> bool,
+}
+
+/// 恢复用户态寄存器后，runtime 负责应用的线程调度动作。
+pub enum Action {
+    Continue,
+    Yield,
+    WaitUntil(u64),
+}
 
 /// 供 runtime 写入执行报告的分派结果。
 pub enum Dispatch {
-    Completed { service: &'static str, status: u32 },
-    Unsupported { number: u32 },
+    Completed {
+        service: &'static str,
+        status: u32,
+        action: Action,
+    },
+    Unsupported {
+        number: u32,
+    },
 }
 
 impl SyscallTable {
@@ -79,7 +158,20 @@ impl SyscallTable {
         // 共享数据中的分派标志保持零，使原生 thunk 选择 x64 SYSCALL。
         cpu.map(KUSER_SHARED_DATA, PAGE_SIZE, Prot::READ)
             .map_err(Error::from)?;
-        Ok(Self(services))
+        time::update_shared_page(cpu, KUSER_SHARED_DATA, 0)?;
+        Ok(Self {
+            services,
+            clock_ms: 0,
+        })
+    }
+
+    /// 将虚拟时间发布给直接读取 KUSER_SHARED_DATA 的真实用户态 DLL。
+    pub fn update_clock(&mut self, cpu: &mut Machine, clock_ms: u64) -> Result<(), Error> {
+        if clock_ms != self.clock_ms {
+            time::update_shared_page(cpu, KUSER_SHARED_DATA, clock_ms)?;
+            self.clock_ms = clock_ms;
+        }
+        Ok(())
     }
 
     /// 在实际 SYSCALL 处派发服务，再恢复 Windows x64 用户态约定。
@@ -87,15 +179,13 @@ impl SyscallTable {
         &self,
         pc: u64,
         cpu: &mut Machine,
-        memory: &mut Memory,
-        registry: &mut Registry,
-        contains_image: &dyn Fn(u64, u64) -> bool,
+        env: Environment<'_>,
     ) -> Result<Dispatch, Error> {
         let number = dword(cpu.reg(Register::RAX)?);
         let mut opcode = [0; 2];
         cpu.read(pc, &mut opcode)?;
         let Some(service) = self
-            .0
+            .services
             .get(&number)
             .copied()
             .filter(|_| opcode == [0x0f, 0x05])
@@ -104,13 +194,54 @@ impl SyscallTable {
         };
         // 只把服务所需的内核状态传给对应的处理模块。
         let mut call = Call { cpu };
+        let mut action = Action::Continue;
         let status = match service {
             NativeSystemService::Memory(operation) => {
-                operation.dispatch(&mut call, memory, contains_image)?
+                operation.dispatch(&mut call, env.memory, env.contains_image)?
             }
             NativeSystemService::QuerySystem => system::query(&mut call)?,
+            NativeSystemService::QueryMemory => {
+                memory::query(&mut call, env.memory, env.image_base)?
+            }
+            NativeSystemService::FlushInstructions => memory::flush(&mut call)?,
             NativeSystemService::QueryProcess => process::query(&mut call)?,
-            NativeSystemService::OpenKey => registry::open(&mut call, registry)?,
+            NativeSystemService::OpenKey => registry::open(&mut call, env.registry)?,
+            NativeSystemService::QueryValueKey => registry::query(&mut call, env.registry)?,
+            NativeSystemService::SetValueKey => registry::set(&mut call, env.registry)?,
+            NativeSystemService::OpenFile => file::open(&mut call, env.files, false)?,
+            NativeSystemService::CreateFile => file::open(&mut call, env.files, true)?,
+            NativeSystemService::ReadFile => file::read(&mut call, env.files)?,
+            NativeSystemService::QueryFile => file::query(&mut call, env.files)?,
+            NativeSystemService::QueryVolume => {
+                file::query_volume(&mut call, env.files, env.processes)?
+            }
+            NativeSystemService::FileAttributes => file::attributes(&mut call, env.files, false)?,
+            NativeSystemService::FullFileAttributes => {
+                file::attributes(&mut call, env.files, true)?
+            }
+            NativeSystemService::Close => {
+                let handle = call.argument(0)?;
+                if env.files.close(handle)
+                    || env.processes.close(handle)
+                    || env.registry.close_native(handle)
+                    || (env.close_thread)(handle)
+                {
+                    0
+                } else {
+                    INVALID_HANDLE
+                }
+            }
+            NativeSystemService::QueryCounter => time::counter(&mut call, env.clock_ms)?,
+            NativeSystemService::Delay => {
+                let (status, wait) = time::delay(&call, env.clock_ms)?;
+                action = wait;
+                status
+            }
+            NativeSystemService::Yield if env.has_ready_thread => {
+                action = Action::Yield;
+                0
+            }
+            NativeSystemService::Yield => NO_YIELD_PERFORMED,
         };
 
         // 模拟 SYSCALL 覆盖的寄存器，并从下一条用户态指令继续执行。
@@ -122,6 +253,7 @@ impl SyscallTable {
         Ok(Dispatch::Completed {
             service: service.name(),
             status,
+            action,
         })
     }
 }
@@ -147,6 +279,45 @@ impl Call<'_> {
         let mut bytes = [0; 8];
         self.cpu.read(address, &mut bytes)?;
         Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// 读取 x64 OBJECT_ATTRIBUTES 中的根句柄和对象路径。
+    fn object_name(&self, address: u64) -> Result<Result<(u64, String), u32>, Error> {
+        if !self.cpu.allows_access(address, 48, Prot::READ)? {
+            return Ok(Err(ACCESS_VIOLATION));
+        }
+        let mut object = [0; 48];
+        self.cpu.read(address, &mut object)?;
+        let root = u64::from_le_bytes(object[8..16].try_into().expect("RootDirectory"));
+        let name = u64::from_le_bytes(object[16..24].try_into().expect("ObjectName"));
+        Ok(self.unicode_string(name)?.map(|text| (root, text)))
+    }
+
+    /// 拷贝 x64 UNICODE_STRING 在 guest 中引用的 UTF-16 数据。
+    fn unicode_string(&self, address: u64) -> Result<Result<String, u32>, Error> {
+        if !self.cpu.allows_access(address, 16, Prot::READ)? {
+            return Ok(Err(ACCESS_VIOLATION));
+        }
+        let mut text = [0; 16];
+        self.cpu.read(address, &mut text)?;
+        let size = usize::from(u16::from_le_bytes([text[0], text[1]]));
+        if size == 0 {
+            return Ok(Ok(String::new()));
+        }
+        if size % 2 != 0 {
+            return Ok(Err(INVALID_PARAMETER));
+        }
+        let buffer = u64::from_le_bytes(text[8..].try_into().expect("UNICODE_STRING Buffer"));
+        if !self.cpu.allows_access(buffer, size as u64, Prot::READ)? {
+            return Ok(Err(ACCESS_VIOLATION));
+        }
+        let mut bytes = vec![0; size];
+        self.cpu.read(buffer, &mut bytes)?;
+        let units: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        Ok(String::from_utf16(&units).map_err(|_| INVALID_PARAMETER))
     }
 }
 

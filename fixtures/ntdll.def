@@ -1,3 +1,26 @@
 LIBRARY NTDLL.dll
 EXPORTS
     RtlCompareMemory
+    NtAllocateVirtualMemory
+    NtAllocateVirtualMemoryEx
+    NtProtectVirtualMemory
+    NtQueryVirtualMemory
+    NtFlushInstructionCache
+    NtFreeVirtualMemory
+    NtQuerySystemInformation
+    NtQueryInformationProcess
+    NtOpenKey
+    NtQueryValueKey
+    NtSetValueKey
+    NtOpenFile
+    NtCreateFile
+    NtReadFile
+    NtQueryInformationFile
+    NtQueryVolumeInformationFile
+    NtQueryAttributesFile
+    NtQueryFullAttributesFile
+    NtClose
+    NtQueryPerformanceCounter
+    NtQuerySystemTime
+    NtDelayExecution
+    NtYieldExecution

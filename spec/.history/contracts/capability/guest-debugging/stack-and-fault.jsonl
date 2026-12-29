@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2026-12-29 11:15:24+08:00", "changeId": "guest-debugging", "source": "sync", "title": "调用栈与失败现场", "content": "在暂停和执行错误时提供当前 guest 线程、关键寄存器及基于 Windows x64 PE 元数据恢复的调用栈。帧包含绝对地址、有归属时的模块与偏移。遇到缺少或不支持的展开信息时给出终止原因。内存故障还携带访存地址、方向及长度。运行命令生成的 JSON 和 `--human/-m` 终端展示复用同一份结构化失败数据。", "historyId": "ac3fb378c55b4208a297d2ed09d2292a"}

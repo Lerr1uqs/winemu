@@ -15,6 +15,8 @@ const HEAP_MANAGER_PDB: [u8; 16] = [
     0x8b, 0xfe, 0x10, 0xe0, 0x5c, 0xe3, 0x96, 0x4c, 0x1b, 0x7e, 0x76, 0x58, 0xb5, 0xbc, 0xae, 0x9d,
 ];
 const HEAP_MANAGER_RVA: u64 = 0x0011_9378;
+// 当前 PDB 身份下，LdrpInitializeProcess 在 RtlFls 路径使用的空链表头。
+const FLS_LIST_HEAD_RVA: u64 = 0x001c_de78;
 // 同一版 ntdll 的 RtlCreateProcessParametersEx 使用 0x448 字节的 x64 固定结构。
 const PROCESS_PARAMETERS_LENGTH: u32 = 0x448;
 
@@ -72,6 +74,10 @@ impl GuestRuntime {
         let capacity = u32::try_from(PAGE_SIZE).expect("guest 页大小能放入 ULONG");
         let parameters = self.allocate(u64::from(capacity), Protection::ReadWrite)?;
         Process::install_parameters(self, parameters, capacity, PROCESS_PARAMETERS_LENGTH)?;
+        // 初始化宿主未运行的 Windows 进程引导字段，随后由真实 ntdll 管理 FLS。
+        let fls_list = ntdll_base + FLS_LIST_HEAD_RVA;
+        self.cpu
+            .write(fls_list, &[fls_list.to_le_bytes(); 2].concat())?;
         let status = self.call_heap_initializer(ntdll_base + HEAP_MANAGER_RVA, &[0])?;
         // Windows 的 NT_SUCCESS 按有符号 32 位 NTSTATUS 判断，非负值包含成功和信息状态。
         let ntstatus = i32::from_ne_bytes(dword(status).to_ne_bytes());

@@ -30,6 +30,7 @@ struct LoadedImage {
     module: Module,
     exports: BTreeMap<Symbol, Export>,
     tls: Option<winemu_pe::Tls>,
+    functions: Vec<winemu_pe::RuntimeFunction>,
 }
 
 struct PlannedImage {
@@ -72,6 +73,52 @@ pub(crate) fn is_contract(name: &str) -> bool {
 }
 
 impl Modules {
+    /// 查询地址所属的 PE 预留映像。
+    fn image_at(&self, address: u64) -> Option<&LoadedImage> {
+        self.images.values().find(|image| {
+            let module = &image.module;
+            (module.base..module.base + u64::from(module.size)).contains(&address)
+        })
+    }
+
+    /// 返回映射页所属 PE 的装载基址。
+    pub(crate) fn image_base(&self, address: u64) -> Option<u64> {
+        self.image_at(address).map(|image| image.module.base)
+    }
+
+    /// 定位指令所属模块、已知导出和当前 Windows x64 函数范围。
+    pub(crate) fn locate_instruction(
+        &self,
+        address: u64,
+    ) -> Option<(
+        &Module,
+        u32,
+        Option<&str>,
+        Option<winemu_pe::RuntimeFunction>,
+    )> {
+        let image = self.image_at(address)?;
+        let rva = u32::try_from(address - image.module.base).ok()?;
+        let index = image
+            .functions
+            .partition_point(|function| function.start <= rva);
+        let function = index
+            .checked_sub(1)
+            .map(|index| image.functions[index])
+            .filter(|function| rva < function.end);
+        let symbol = image
+            .exports
+            .iter()
+            .find_map(|(symbol, export)| match (symbol, export) {
+                (Symbol::Name(name), Export::Address(entry))
+                    if *entry == function.map_or(rva, |f| f.start) =>
+                {
+                    Some(name.as_str())
+                }
+                _ => None,
+            });
+        Some((&image.module, rva, symbol, function))
+    }
+
     /// 按 HMODULE 读取真实映像的信息。
     pub(crate) fn by_base(&self, base: u64) -> Option<&Module> {
         self.images
@@ -127,6 +174,7 @@ impl Modules {
     ) -> Result<(Module, Vec<Module>), Error> {
         let mut plan = LoadPlan::new(self, apis, paths);
         let root = module_name(input.name);
+        log::debug!(target: "winemu.native.loader", "resolve PE import graph for {root}");
         let module = plan.stage(root.clone(), input.path, input.image, input.base)?;
         plan.link()?;
         let mut order = Vec::new();
@@ -137,6 +185,7 @@ impl Modules {
         }
         let images = plan.images;
         for (name, planned) in images {
+            log::info!(target: "winemu.native.loader", "mapped {name} at {:#x}", planned.module.base);
             if !planned.module.is_dll {
                 self.main = Some(planned.module.base);
             }
@@ -146,6 +195,7 @@ impl Modules {
                     module: planned.module,
                     exports: planned.image.exports,
                     tls: planned.image.tls,
+                    functions: planned.image.functions,
                 },
             );
         }
