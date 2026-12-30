@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use winemu_backend_unicorn::{CpuState, Machine, Register};
-use winemu_kernel::{TEB_ADDRESS, THREAD_ID, syscall::STATUS_ALERTED};
+use winemu_kernel::{
+    TEB_ADDRESS, THREAD_ID,
+    syscall::{STATUS_ALERTED, SchedulerServices},
+};
 
 use crate::{Error, STACK_TOP, abi, windows::objects::Objects};
 
@@ -311,30 +314,6 @@ impl Scheduler {
         signaled
     }
 
-    /// 唤醒同一 guest 的线程，或把信号保留给它下一次按线程 ID 等待。
-    pub(crate) fn alert_thread(&mut self, id: u32) -> bool {
-        let Some(thread) = self.threads.get_mut(&id) else {
-            return false;
-        };
-        match &mut thread.state {
-            State::Exited(_) => return false,
-            State::Waiting(_, wait)
-                if wait.target == Some(WaitTarget::ThreadAlert)
-                    && wait.deadline.is_none_or(|time| time > self.clock) =>
-            {
-                wait.target = Some(WaitTarget::Alerted);
-            }
-            _ => thread.alert_pending = true,
-        }
-        true
-    }
-
-    /// 消耗当前线程在进入等待之前收到的信号。
-    pub(crate) fn consume_alert(&mut self) -> bool {
-        let thread = self.threads.get_mut(&self.current).expect("当前线程");
-        std::mem::take(&mut thread.alert_pending)
-    }
-
     /// 标记工作线程退出并唤醒可继续执行的线程。
     pub(crate) fn finish(&mut self, cpu: &mut Machine, code: u32) -> Result<(), Error> {
         self.threads.get_mut(&self.current).expect("当前线程").state = State::Exited(code);
@@ -415,5 +394,46 @@ impl Scheduler {
             _ => {}
         }
         Ok(())
+    }
+}
+
+impl SchedulerServices for Scheduler {
+    /// 将原生事件登记到 Win32 等待和设置操作使用的对象表。
+    fn create_event(&mut self, access: u32, manual: bool, signaled: bool) -> u64 {
+        self.objects.create_unnamed_event(access, manual, signaled)
+    }
+
+    /// 关闭线程或同步对象的句柄。
+    fn close_handle(&mut self, handle: u64) -> bool {
+        if let Some(id) = self.thread_from_handle(handle) {
+            self.close(id);
+            true
+        } else {
+            self.objects.close(handle)
+        }
+    }
+
+    /// 唤醒同一 guest 的线程，或把信号保留给它下一次按线程 ID 等待。
+    fn alert_thread(&mut self, id: u32) -> bool {
+        let Some(thread) = self.threads.get_mut(&id) else {
+            return false;
+        };
+        match &mut thread.state {
+            State::Exited(_) => return false,
+            State::Waiting(_, wait)
+                if wait.target == Some(WaitTarget::ThreadAlert)
+                    && wait.deadline.is_none_or(|time| time > self.clock) =>
+            {
+                wait.target = Some(WaitTarget::Alerted);
+            }
+            _ => thread.alert_pending = true,
+        }
+        true
+    }
+
+    /// 消耗当前线程在进入等待之前收到的信号。
+    fn consume_alert(&mut self) -> bool {
+        let thread = self.threads.get_mut(&self.current).expect("当前线程");
+        std::mem::take(&mut thread.alert_pending)
     }
 }

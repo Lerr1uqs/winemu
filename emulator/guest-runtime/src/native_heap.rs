@@ -59,7 +59,7 @@ impl GuestRuntime {
         self.load_path(kernel32)?;
         self.memory.expand_for_native_heap();
 
-        self.syscalls = Some(SyscallTable::bind(&mut self.cpu, |name| {
+        self.syscalls = Some(SyscallTable::bind(&self.cpu, |name| {
             self.modules
                 .resolve(&self.apis, "ntdll.dll", &Symbol::Name(name.into()))
         })?);

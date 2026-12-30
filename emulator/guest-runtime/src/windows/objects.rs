@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use winemu_kernel::syscall::EVENT_ALL_ACCESS;
+
 use crate::{Error, GuestRuntime};
 
 use super::{Builtin, dword};
@@ -19,7 +21,7 @@ impl Kind {
     /// 返回创建对象时授予的 Win32 访问掩码。
     fn all_access(self) -> u32 {
         match self {
-            Self::Event => 0x001f_0003,
+            Self::Event => EVENT_ALL_ACCESS,
             Self::Mutex => 0x001f_0001,
         }
     }
@@ -74,11 +76,27 @@ impl Objects {
         handle
     }
 
-    /// 发布新对象并返回一个具有完全访问权的句柄。
-    fn create(&mut self, object: Object, kind: Kind) -> u64 {
+    /// 发布新对象，并为返回的句柄授予指定访问位。
+    fn create(&mut self, object: Object, access: u32) -> u64 {
         let id = self.next;
         self.objects.insert(id, object);
-        self.open(id, kind.all_access())
+        self.open(id, access)
+    }
+
+    /// 原生创建入口在同一张对象表登记无名事件。
+    pub(crate) fn create_unnamed_event(
+        &mut self,
+        access: u32,
+        manual: bool,
+        signaled: bool,
+    ) -> u64 {
+        self.create(
+            Object {
+                name: None,
+                state: State::Event { manual, signaled },
+            },
+            access,
+        )
     }
 
     /// 校验等待所需的访问权并返回对象编号。None 对应其他类型的句柄。
@@ -274,7 +292,7 @@ impl GuestRuntime {
             }
         }
         self.set_last_error(0)?;
-        Ok(Ok(self.scheduler.objects.create(object, kind)))
+        Ok(Ok(self.scheduler.objects.create(object, kind.all_access())))
     }
 
     /// 按对象类型及访问掩码打开命名同步对象。

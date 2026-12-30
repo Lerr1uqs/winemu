@@ -1,5 +1,7 @@
 //! 绑定 guest ntdll 的系统服务号，处理 Windows x64 syscall ABI。
 
+mod completion;
+mod event;
 mod file;
 mod memory;
 mod process;
@@ -9,11 +11,16 @@ mod time;
 
 use std::collections::BTreeMap;
 use winemu_backend_unicorn::{Machine, Prot, Register};
-use winemu_pe::PAGE_SIZE;
+use zerocopy::{
+    Immutable, IntoBytes,
+    byteorder::little_endian::{U32, U64},
+};
 
 use crate::{Error, files::Files, memory::Memory, processes::Processes, registry::Registry};
 
-const KUSER_SHARED_DATA: u64 = 0x7ffe_0000;
+pub use completion::CompletionObjects;
+pub use event::EVENT_ALL_ACCESS;
+
 const ALLOCATION_GRANULARITY: u64 = 0x1_0000;
 const CURRENT_PROCESS: u64 = u64::MAX;
 const INVALID_INFO_CLASS: u32 = 0xc000_0003;
@@ -28,11 +35,32 @@ const NO_YIELD_PERFORMED: u32 = 0x4000_0024;
 pub const STATUS_ALERTED: u32 = 0x101;
 const STATUS_TIMEOUT: u32 = 0x102;
 
+/// 同步 I/O 和完成端口共享的 x64 IO_STATUS_BLOCK。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct IoStatusBlock {
+    status: U32,
+    reserved: U32,
+    information: U64,
+}
+
+impl IoStatusBlock {
+    /// 将 NTSTATUS 与对应的操作信息编码为 guest 结构。
+    fn new(status: u32, information: u64) -> Self {
+        Self {
+            status: status.into(),
+            reserved: U32::ZERO,
+            information: information.into(),
+        }
+    }
+}
+
 /// 由服务号选中的 Windows 原生系统服务。
 #[derive(Clone, Copy)]
 enum NativeSystemService {
     Memory(memory::Operation),
     QuerySystem,
+    QuerySystemExtended,
     QueryMemory,
     FlushInstructions,
     QueryProcess,
@@ -46,6 +74,11 @@ enum NativeSystemService {
     QueryVolume,
     FileAttributes,
     FullFileAttributes,
+    CreateEvent,
+    CreateWaitCompletionPacket,
+    CreateIoCompletion,
+    SetIoCompletion,
+    RemoveIoCompletion,
     Close,
     QueryCounter,
     Delay,
@@ -55,12 +88,13 @@ enum NativeSystemService {
 }
 
 impl NativeSystemService {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 31] = [
         Self::Memory(memory::Operation::Allocate),
         Self::Memory(memory::Operation::AllocateEx),
         Self::Memory(memory::Operation::Free),
         Self::Memory(memory::Operation::Protect),
         Self::QuerySystem,
+        Self::QuerySystemExtended,
         Self::QueryMemory,
         Self::FlushInstructions,
         Self::QueryProcess,
@@ -74,6 +108,11 @@ impl NativeSystemService {
         Self::QueryVolume,
         Self::FileAttributes,
         Self::FullFileAttributes,
+        Self::CreateEvent,
+        Self::CreateWaitCompletionPacket,
+        Self::CreateIoCompletion,
+        Self::SetIoCompletion,
+        Self::RemoveIoCompletion,
         Self::Close,
         Self::QueryCounter,
         Self::Delay,
@@ -88,6 +127,7 @@ impl NativeSystemService {
         match self {
             Self::Memory(operation) => operation.name(),
             Self::QuerySystem => "NtQuerySystemInformation",
+            Self::QuerySystemExtended => "NtQuerySystemInformationEx",
             Self::QueryMemory => "NtQueryVirtualMemory",
             Self::FlushInstructions => "NtFlushInstructionCache",
             Self::QueryProcess => "NtQueryInformationProcess",
@@ -101,6 +141,11 @@ impl NativeSystemService {
             Self::QueryVolume => "NtQueryVolumeInformationFile",
             Self::FileAttributes => "NtQueryAttributesFile",
             Self::FullFileAttributes => "NtQueryFullAttributesFile",
+            Self::CreateEvent => "NtCreateEvent",
+            Self::CreateWaitCompletionPacket => "NtCreateWaitCompletionPacket",
+            Self::CreateIoCompletion => "NtCreateIoCompletion",
+            Self::SetIoCompletion => "NtSetIoCompletion",
+            Self::RemoveIoCompletion => "NtRemoveIoCompletion",
             Self::Close => "NtClose",
             Self::QueryCounter => "NtQueryPerformanceCounter",
             Self::Delay => "NtDelayExecution",
@@ -115,7 +160,6 @@ impl NativeSystemService {
 /// 当前 guest 在实际 ntdll 导出上绑定的系统服务表。
 pub struct SyscallTable {
     services: BTreeMap<u32, NativeSystemService>,
-    clock_ms: u64,
 }
 
 /// 单次系统调用使用的 guest 对象和调度信息。
@@ -124,18 +168,24 @@ pub struct Environment<'a> {
     pub registry: &'a mut Registry,
     pub files: &'a mut Files,
     pub processes: &'a mut Processes,
+    pub completions: &'a mut CompletionObjects,
     pub contains_image: &'a dyn Fn(u64, u64) -> bool,
     pub image_base: &'a dyn Fn(u64) -> Option<u64>,
     pub clock_ms: u64,
     pub has_ready_thread: bool,
-    pub thread: &'a mut dyn FnMut(ThreadOperation) -> bool,
+    pub scheduler: &'a mut dyn SchedulerServices,
 }
 
-/// NT 服务借用 runtime 的线程句柄和按线程 ID 的信号状态。
-pub enum ThreadOperation {
-    Close(u64),
-    ConsumeAlert,
-    Alert(u32),
+/// NT 服务使用调度器持有的同步对象、线程句柄和通知状态。
+pub trait SchedulerServices {
+    /// 在 Win32 和 NT 共用的对象表创建无名事件。
+    fn create_event(&mut self, access: u32, manual: bool, signaled: bool) -> u64;
+    /// 关闭调度器持有的同步对象或线程句柄。
+    fn close_handle(&mut self, handle: u64) -> bool;
+    /// 消耗当前线程已经收到的按 TID 通知。
+    fn consume_alert(&mut self) -> bool;
+    /// 向当前 guest 中的目标线程发出按 TID 通知。
+    fn alert_thread(&mut self, id: u32) -> bool;
 }
 
 /// 恢复用户态寄存器后，runtime 负责应用的线程调度动作。
@@ -159,9 +209,9 @@ pub enum Dispatch {
 }
 
 impl SyscallTable {
-    /// 从真实 x64 thunk 读取服务号，并提供 thunk 所读的共享数据页。
+    /// 从真实 x64 thunk 读取服务号，建立当前资产对应的分发表。
     pub fn bind<E: From<Error>>(
-        cpu: &mut Machine,
+        cpu: &Machine,
         resolve: impl Fn(&str) -> Result<u64, E>,
     ) -> Result<Self, E> {
         let mut services = BTreeMap::new();
@@ -174,23 +224,7 @@ impl SyscallTable {
             };
             services.insert(u32::from_le_bytes([a, b, c, d]), service);
         }
-        // 共享数据中的分派标志保持零，使原生 thunk 选择 x64 SYSCALL。
-        cpu.map(KUSER_SHARED_DATA, PAGE_SIZE, Prot::READ)
-            .map_err(Error::from)?;
-        time::update_shared_page(cpu, KUSER_SHARED_DATA, 0)?;
-        Ok(Self {
-            services,
-            clock_ms: 0,
-        })
-    }
-
-    /// 将虚拟时间发布给直接读取 KUSER_SHARED_DATA 的真实用户态 DLL。
-    pub fn update_clock(&mut self, cpu: &mut Machine, clock_ms: u64) -> Result<(), Error> {
-        if clock_ms != self.clock_ms {
-            time::update_shared_page(cpu, KUSER_SHARED_DATA, clock_ms)?;
-            self.clock_ms = clock_ms;
-        }
-        Ok(())
+        Ok(Self { services })
     }
 
     /// 在实际 SYSCALL 处派发服务，再恢复 Windows x64 用户态约定。
@@ -219,6 +253,7 @@ impl SyscallTable {
                 operation.dispatch(&mut call, env.memory, env.contains_image)?
             }
             NativeSystemService::QuerySystem => system::query(&mut call)?,
+            NativeSystemService::QuerySystemExtended => system::query_extended(&mut call)?,
             NativeSystemService::QueryMemory => {
                 memory::query(&mut call, env.memory, env.image_base)?
             }
@@ -238,12 +273,24 @@ impl SyscallTable {
             NativeSystemService::FullFileAttributes => {
                 file::attributes(&mut call, env.files, true)?
             }
+            NativeSystemService::CreateEvent => event::create(&mut call, env.scheduler)?,
+            NativeSystemService::CreateWaitCompletionPacket => {
+                completion::create_packet(&mut call, env.completions)?
+            }
+            NativeSystemService::CreateIoCompletion => {
+                completion::create_port(&mut call, env.completions)?
+            }
+            NativeSystemService::SetIoCompletion => completion::post(&call, env.completions)?,
+            NativeSystemService::RemoveIoCompletion => {
+                completion::remove(&mut call, env.completions)?
+            }
             NativeSystemService::Close => {
                 let handle = call.argument(0)?;
                 if env.files.close(handle)
                     || env.processes.close(handle)
                     || env.registry.close_native(handle)
-                    || (env.thread)(ThreadOperation::Close(handle))
+                    || env.completions.close(handle)
+                    || env.scheduler.close_handle(handle)
                 {
                     0
                 } else {
@@ -265,7 +312,7 @@ impl SyscallTable {
                 };
                 match deadline {
                     Err(status) => status,
-                    Ok(_) if (env.thread)(ThreadOperation::ConsumeAlert) => STATUS_ALERTED,
+                    Ok(_) if env.scheduler.consume_alert() => STATUS_ALERTED,
                     Ok(Some(deadline)) if deadline <= env.clock_ms => STATUS_TIMEOUT,
                     Ok(deadline) => {
                         action = Action::WaitForThreadAlert(deadline);
@@ -276,7 +323,7 @@ impl SyscallTable {
             NativeSystemService::AlertThread(_) => {
                 // 单进程按 TID 交接信号。Ex 入口的锁提示不参与 guest 调度选择。
                 let thread = u32::try_from(call.argument(0)?).ok();
-                if thread.is_some_and(|id| (env.thread)(ThreadOperation::Alert(id))) {
+                if thread.is_some_and(|id| env.scheduler.alert_thread(id)) {
                     0
                 } else {
                     INVALID_CID

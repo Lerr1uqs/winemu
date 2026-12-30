@@ -53,7 +53,7 @@ def build(output: Path) -> None:
         f"/def:{FIXTURES / 'bridge.def'}", "/out:bridge.dll", "bridge.obj", "leaf.lib", "kernel32.lib")
     run(link, "/nologo", "/nodefaultlib", "/dll", "/entry:DllMain", "/base:0x190000000",
         "/out:dynamic.dll", "dynamic.obj")
-    run(link, "/nologo", "/nodefaultlib", "/dll", "/entry:DllMain",
+    run(link, "/nologo", "/nodefaultlib", "/dll", "/entry:DllMain", "/base:0x1b0000000",
         f"/def:{FIXTURES / 'delay_target.def'}", "/out:delay_target.dll", "delay_target.obj")
     for name, defines in (("delay_import", ()), ("delay_guest_helper", ("-DWINEMU_GUEST_DELAY_HELPER",))):
         # 让链接器生成实际的延迟目录、IAT、跳板和基址重定位。

@@ -1,10 +1,14 @@
 //! NT 同步文件服务共用 guest 文件节点、句柄和读取游标。
 
 use winemu_backend_unicorn::Prot;
+use zerocopy::{
+    Immutable, IntoBytes,
+    byteorder::little_endian::{U32, U64},
+};
 
 use super::{
     ACCESS_VIOLATION, Call, INFO_LENGTH_MISMATCH, INVALID_HANDLE, INVALID_INFO_CLASS,
-    INVALID_PARAMETER, OBJECT_NAME_NOT_FOUND, OBJECT_PATH_NOT_FOUND, dword,
+    INVALID_PARAMETER, IoStatusBlock, OBJECT_NAME_NOT_FOUND, OBJECT_PATH_NOT_FOUND, dword,
 };
 use crate::{
     Error,
@@ -12,7 +16,7 @@ use crate::{
     processes::{Processes, STDERR, STDOUT},
 };
 
-const IO_STATUS_SIZE: u64 = 16;
+const IO_STATUS_SIZE: u64 = size_of::<IoStatusBlock>() as u64;
 const FILE_OPEN: u32 = 1;
 const GENERIC_WRITE: u32 = 1 << 30;
 const GENERIC_ALL: u32 = 1 << 28;
@@ -36,6 +40,56 @@ const FILE_DEVICE_DISK: u32 = 7;
 const FILE_DEVICE_NAMED_PIPE: u32 = 17;
 const FILE_DEVICE_CONSOLE: u32 = 0x50;
 const USE_FILE_POINTER: u64 = u64::MAX - 1;
+
+/// NT 文件属性查询共用的四个时间字段。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct FileTimes {
+    creation: U64,
+    last_access: U64,
+    last_write: U64,
+    change: U64,
+}
+
+/// NtQueryAttributesFile 返回的 x64 FILE_BASIC_INFORMATION。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct FileBasicInformation {
+    times: FileTimes,
+    attributes: U32,
+    reserved: U32,
+}
+
+/// NtQueryFullAttributesFile 返回的 x64 FILE_NETWORK_OPEN_INFORMATION。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct FileNetworkOpenInformation {
+    times: FileTimes,
+    allocation_size: U64,
+    end_of_file: U64,
+    attributes: U32,
+    reserved: U32,
+}
+
+/// 文件大小、链接数及对象类型的 x64 FILE_STANDARD_INFORMATION。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct FileStandardInformation {
+    allocation_size: U64,
+    end_of_file: U64,
+    number_of_links: U32,
+    delete_pending: u8,
+    directory: u8,
+    reserved: [u8; 2],
+}
+
+/// NtQueryVolumeInformationFile 的 FILE_FS_DEVICE_INFORMATION。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct FileFsDeviceInformation {
+    device_type: U32,
+    characteristics: U32,
+}
 
 /// 接受打开已有文件的请求，并发布实际 guest 句柄及 I/O 状态。
 pub(super) fn open(call: &mut Call<'_>, files: &mut Files, create: bool) -> Result<u32, Error> {
@@ -68,8 +122,11 @@ pub(super) fn attributes(call: &mut Call<'_>, files: &Files, full: bool) -> Resu
         Err(status) => return Ok(status),
     };
     let address = call.argument(1)?;
-    let mut data = [0; 56];
-    let length = if full { data.len() } else { 40 };
+    let length = if full {
+        size_of::<FileNetworkOpenInformation>()
+    } else {
+        size_of::<FileBasicInformation>()
+    };
     if !call
         .cpu
         .allows_access(address, length as u64, Prot::WRITE)?
@@ -79,17 +136,33 @@ pub(super) fn attributes(call: &mut Call<'_>, files: &Files, full: bool) -> Resu
     let Some(attributes) = files.attributes(&path) else {
         return Ok(OBJECT_NAME_NOT_FOUND);
     };
-    // 基本信息与网络打开信息共用时间字段，完整结构另外携带长度。
-    let flags_at = if full {
-        let size = attributes.size();
-        data[32..40].copy_from_slice(&winemu_pe::page_align(size).to_le_bytes());
-        data[40..48].copy_from_slice(&size.to_le_bytes());
-        48
-    } else {
-        32
+    let [creation, last_access, last_write] = attributes.timestamps();
+    // 只读快照默认把最后一次内容写入时间作为更改时间。
+    let times = FileTimes {
+        creation,
+        last_access,
+        last_write,
+        change: last_write,
     };
-    data[flags_at..flags_at + 4].copy_from_slice(&attributes.flags().to_le_bytes());
-    call.cpu.write(address, &data[..length])?;
+    let flags = attributes.flags().into();
+    if full {
+        let size = attributes.size();
+        let data = FileNetworkOpenInformation {
+            times,
+            allocation_size: winemu_pe::page_align(size).into(),
+            end_of_file: size.into(),
+            attributes: flags,
+            reserved: U32::ZERO,
+        };
+        call.cpu.write(address, data.as_bytes())?;
+    } else {
+        let data = FileBasicInformation {
+            times,
+            attributes: flags,
+            reserved: U32::ZERO,
+        };
+        call.cpu.write(address, data.as_bytes())?;
+    }
     Ok(0)
 }
 
@@ -161,23 +234,27 @@ pub(super) fn query(call: &mut Call<'_>, files: &Files) -> Result<u32, Error> {
     let length = dword(call.argument(3)?);
     let iosb = call.argument(1)?;
     let output = call.argument(2)?;
-    let mut data = [0; 24];
-    if (length as usize) < data.len() {
+    let data = FileStandardInformation {
+        allocation_size: winemu_pe::page_align(size).into(),
+        end_of_file: size.into(),
+        number_of_links: 1.into(),
+        delete_pending: 0,
+        directory: 0,
+        reserved: [0; 2],
+    };
+    let bytes = data.as_bytes();
+    if (length as usize) < bytes.len() {
         return Ok(INFO_LENGTH_MISMATCH);
     }
     if !call.cpu.allows_access(iosb, IO_STATUS_SIZE, Prot::WRITE)?
         || !call
             .cpu
-            .allows_access(output, data.len() as u64, Prot::WRITE)?
+            .allows_access(output, bytes.len() as u64, Prot::WRITE)?
     {
         return Ok(ACCESS_VIOLATION);
     }
-    // AllocationSize 按页上取整，EndOfFile 保留虚拟文件字节长度。
-    data[..8].copy_from_slice(&winemu_pe::page_align(size).to_le_bytes());
-    data[8..16].copy_from_slice(&size.to_le_bytes());
-    data[16..20].copy_from_slice(&1_u32.to_le_bytes());
-    call.cpu.write(output, &data)?;
-    io_status(call, iosb, 0, data.len() as u64)
+    call.cpu.write(output, bytes)?;
+    io_status(call, iosb, 0, bytes.len() as u64)
 }
 
 /// 返回文件、管道和标准输出句柄所对应的设备类型。
@@ -199,25 +276,28 @@ pub(super) fn query_volume(
     } else {
         return Ok(INVALID_HANDLE);
     };
-    if dword(call.argument(3)?) < 8 {
+    let data = FileFsDeviceInformation {
+        device_type: kind.into(),
+        characteristics: U32::ZERO,
+    };
+    let length = size_of::<FileFsDeviceInformation>() as u64;
+    if u64::from(dword(call.argument(3)?)) < length {
         return Ok(INFO_LENGTH_MISMATCH);
     }
     let iosb = call.argument(1)?;
     let output = call.argument(2)?;
     if !call.cpu.allows_access(iosb, IO_STATUS_SIZE, Prot::WRITE)?
-        || !call.cpu.allows_access(output, 8, Prot::WRITE)?
+        || !call.cpu.allows_access(output, length, Prot::WRITE)?
     {
         return Ok(ACCESS_VIOLATION);
     }
-    call.cpu.write(output, &u64::from(kind).to_le_bytes())?;
-    io_status(call, iosb, 0, 8)
+    call.cpu.write(output, data.as_bytes())?;
+    io_status(call, iosb, 0, length)
 }
 
 /// 填写 x64 IO_STATUS_BLOCK 的状态和信息字段。
 fn io_status(call: &mut Call<'_>, address: u64, status: u32, info: u64) -> Result<u32, Error> {
-    let mut bytes = [0; 16];
-    bytes[..4].copy_from_slice(&status.to_le_bytes());
-    bytes[8..].copy_from_slice(&info.to_le_bytes());
-    call.cpu.write(address, &bytes)?;
+    let record = IoStatusBlock::new(status, info);
+    call.cpu.write(address, record.as_bytes())?;
     Ok(status)
 }

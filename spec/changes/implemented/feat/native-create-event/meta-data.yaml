@@ -1,0 +1,19 @@
+id: native-create-event
+title: Native Create Event
+kind: feat
+priority: P2
+createdAt: '2026-12-30T23:01:52+08:00'
+updatedAt: '2026-12-30T23:05:45+08:00'
+affects:
+- type: component
+  id: kernel-syscall
+  change: modify
+baseVersions:
+  component:kernel-syscall:expanded-services:
+    2c2c57d8be0aa63549a93323a3418617e9db5adc6df65b3ff54ef0daf11aa9c5
+sync:
+  appliedAt: '2026-12-30T23:05:45+08:00'
+  deltaHashes:
+    component/kernel-syscall.md:
+      afa268de07d2f77c5f0d1fc403a2ebf8d3c89a306697e640f562d4ecabb3ad8f
+  historyId: 79fad6d763e94aa789cd3c2f232e9374

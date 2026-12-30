@@ -1,0 +1,16 @@
+id: filesystem-mounts
+title: 支持 YAML 文件系统挂载
+kind: feat
+priority: P2
+createdAt: '2026-12-30T22:43:03+08:00'
+updatedAt: '2026-12-30T22:54:54+08:00'
+affects:
+- type: component
+  id: filesystem
+  change: create
+sync:
+  appliedAt: '2026-12-30T22:54:54+08:00'
+  deltaHashes:
+    component/filesystem.md:
+      08ce0a69512888582386d9e560764d556cdbc90555d8edd6ee9f771a6903d627
+  historyId: e082770a23fe458799dab9b0622a68e7

@@ -8,7 +8,7 @@ import click
 from winemu import Emulator, Hive, WinEmuError
 from winemu._cli import echo_api, report_failure, write_json_report
 from winemu._diagnostics import diagnostic_options
-from winemu.system_libraries import AssetError, configured_system32
+from winemu.system_libraries import AssetError
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DLL = ROOT / "build" / "fixtures" / "native_integration.dll"
@@ -34,10 +34,9 @@ class CaseResult:
     syscalls: list[ServiceEvent]
 
 
-def run(system32: Path, dll: Path, *, fault: bool = False) -> list[CaseResult]:
+def run(system32: Path | None, dll: Path, *, fault: bool = False) -> list[CaseResult]:
     """预置虚拟文件和注册表，调用独立的 DLL 子用例。"""
-    emu = Emulator()
-    emu.enable_native_heap(system32)
+    emu = Emulator(system32=system32)
     emu.mount_file(r"C:\winemu-integration.bin", b"abcde")
     emu.set_registry(Hive.LOCAL_MACHINE, r"Software\WinEmu\Integration", "Value", 19)
     module = emu.load(dll)
@@ -76,9 +75,6 @@ def main(dll: Path, system32: Path | None, fault: bool, report: Path | None, hum
     """执行子用例并按相同记录生成 JSON 或终端视图。"""
     if not dll.is_file():
         raise click.BadParameter("先使用 scripts/build_fixtures.py 构建 DLL", param_hint="--dll")
-    system32 = configured_system32(system32)
-    if system32 is None:
-        raise click.BadParameter("需要包含原生堆 DLL 的 System32", param_hint="--system32")
     target = report if human else (report or DEFAULT_REPORT)
     try:
         results = run(system32, dll, fault=fault)

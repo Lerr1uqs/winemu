@@ -7,13 +7,13 @@ import subprocess
 
 import click
 
-from winemu.system_libraries import configured_system32
+from winemu.system_libraries import AssetError, configured_system32
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 @click.command(help=__doc__)
-@click.option("--system32", type=click.Path(path_type=Path, file_okay=False), help="可选的 Windows x64 System32 路径")
+@click.option("--system32", type=click.Path(path_type=Path, file_okay=False), help="覆盖 Windows x64 System32 缓存路径")
 @click.option("--keep-logs", is_flag=True, help="把测试日志保存到 build/logs")
 def main(system32: Path | None, keep_logs: bool) -> None:
     """按依赖顺序构建 Python 扩展、运行 Rust 测试并验证 Python 入口。"""
@@ -31,9 +31,10 @@ def main(system32: Path | None, keep_logs: bool) -> None:
     if missing:
         raise click.ClickException(f"缺少 Authenticode 测试所需的宿主工具：{'、'.join(missing)}。见 README 的安装和验收章节。")
 
-    system32 = configured_system32(system32)
-    if system32 is not None:
-        env["WINEMU_SYSTEM32"] = str(system32.resolve())
+    try:
+        env["WINEMU_SYSTEM32"] = str(configured_system32(system32).resolve())
+    except (AssetError, OSError) as error:
+        raise click.ClickException(str(error)) from error
 
     commands = (
         ("install", ["uv", "sync", "--locked", "--reinstall-package", "winemu"]),

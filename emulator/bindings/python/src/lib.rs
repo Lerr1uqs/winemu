@@ -14,8 +14,9 @@ use pyo3::{
     types::{PyBytes, PyModule},
 };
 use winemu_guest_runtime::{
-    CommandOutput, DebugSnapshot, Error, Event, GuestEvent, GuestRuntime, MemoryAccess, Module,
-    Protection, Register, RegistryValue, StackFrame, Symbol, VirtualProcess,
+    CommandOutput, DebugSnapshot, Error, Event, FileProperties, GuestEvent, GuestRuntime,
+    MemoryAccess, Module, MountEntry, Protection, Register, RegistryValue, StackFrame, Symbol,
+    VirtualProcess,
 };
 
 create_exception!(_winemu, WinEmuError, PyRuntimeError);
@@ -23,7 +24,9 @@ create_exception!(_winemu, WinEmuError, PyRuntimeError);
 /// 保留核心层的错误消息供 Python 用户定位缺失的模块、API 或指令。
 fn project(error: Error) -> PyErr {
     match error {
-        Error::Input(_) | Error::MemoryRequest => PyValueError::new_err(error.to_string()),
+        Error::Input(_) | Error::MemoryRequest | Error::MountEntry(_) => {
+            PyValueError::new_err(error.to_string())
+        }
         _ => WinEmuError::new_err(error.to_string()),
     }
 }
@@ -214,22 +217,21 @@ struct PyEvent {
 #[pyclass(name = "NativeRuntime", module = "winemu._winemu", unsendable)]
 struct PyRuntime(GuestRuntime);
 
+// Python 已完成 YAML 校验。FFI 只负责把属性和文件字节交给 guest 文件树。
+type FileMount = (String, Option<Vec<u8>>, Option<u32>, [u64; 3]);
+
 #[pymethods]
 impl PyRuntime {
-    /// 创建独立的 Windows guest runtime。
+    /// 创建独立的 Windows guest runtime，并在对脚本公开前引导原生堆。
     #[new]
-    fn new() -> PyResult<Self> {
-        GuestRuntime::new().map(Self).map_err(project)
-    }
-
-    /// 添加批准的 DLL 搜索路径。
-    fn add_dll_directory(&mut self, path: PathBuf) -> PyResult<()> {
-        self.0.add_dll_directory(&path).map_err(project)
-    }
-
-    /// 从已验证的本地系统目录启用真实 Windows 堆。
-    fn enable_native_heap(&mut self, path: PathBuf) -> PyResult<()> {
-        self.0.enable_native_heap(&path).map_err(project)
+    fn new(system32: PathBuf, dll_dirs: Vec<PathBuf>) -> PyResult<Self> {
+        let mut runtime = GuestRuntime::new().map_err(project)?;
+        // 用户提供的 DLL 搜索目录先于常规 System32 路径，底层库仍由原生引导锁定。
+        for directory in dll_dirs {
+            runtime.add_dll_directory(&directory).map_err(project)?;
+        }
+        runtime.enable_native_heap(&system32).map_err(project)?;
+        Ok(Self(runtime))
     }
 
     /// 注册 API-set 合约映射。
@@ -527,6 +529,19 @@ impl PyRuntime {
     /// 以脚本提供的内容挂载 virtual Windows 文件。
     fn mount_file(&mut self, path: &str, data: &[u8]) -> PyResult<()> {
         self.0.mount_file(path, data).map_err(project)
+    }
+
+    /// 一次发布解析后的文件系统配置。
+    fn mount_filesystem(&mut self, entries: Vec<FileMount>) -> PyResult<()> {
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|(path, data, attributes, times)| MountEntry {
+                path,
+                data,
+                properties: FileProperties { attributes, times },
+            })
+            .collect();
+        self.0.mount_filesystem(&entries).map_err(project)
     }
 
     /// 设置 guest 环境变量。

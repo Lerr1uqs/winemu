@@ -14,7 +14,7 @@ import click
 from winemu import Emulator, Module, WinEmuError
 from winemu._cli import failure_payload, report_failure, write_json_report
 from winemu._diagnostics import diagnostic_options
-from winemu.system_libraries import AssetError, configured_system32
+from winemu.system_libraries import AssetError
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "build" / "public-dll"
@@ -138,18 +138,15 @@ def main(
 ) -> None:
     """在原生系统库配置下运行公开样本，并记录失败所处阶段。"""
     release = RELEASES[sample]
-    system32 = configured_system32(system32)
-    if system32 is None:
-        raise click.BadParameter("需要原生堆使用的完整系统库", param_hint="--system32")
     target = report if human else (report or REPORTS / f"public-dll-{sample}.json")
     stage = "asset"
     error = None
     result = None
-    emu = Emulator(dll_dirs=dll_dir)
+    emu = None
     try:
         dll = release.provision(download)
         stage = "native_bootstrap"
-        emu.enable_native_heap(system32)
+        emu = Emulator(system32=system32, dll_dirs=dll_dir)
         emu.take_events()
         stage = "load"
         module = emu.load(dll, initialize=False)
@@ -168,7 +165,7 @@ def main(
         WinEmuError,
     ) as failure:
         error = failure
-    events, dropped = emu.take_events()
+    events, dropped = emu.take_events() if emu is not None else ([], 0)
     syscalls = sorted({event.name for event in events if event.kind == "syscall" and event.name})
     if target is not None:
         write_json_report(

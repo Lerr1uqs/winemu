@@ -1,0 +1,16 @@
+id: peb-loader-state
+title: Peb Loader State
+kind: feat
+priority: P2
+createdAt: '2026-12-30T23:41:23+08:00'
+updatedAt: '2026-12-30T23:44:05+08:00'
+affects:
+- type: architecture
+  id: winemu
+  change: modify
+sync:
+  appliedAt: '2026-12-30T23:44:05+08:00'
+  deltaHashes:
+    architecture/winemu.md:
+      f51031776230f3525ca44dea087526f601ea23c2353849ffc76f9b0a02d164c8
+  historyId: 6dc7ae11329c4395802483e3c60cca1d

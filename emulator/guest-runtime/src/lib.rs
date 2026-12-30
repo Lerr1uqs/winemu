@@ -24,7 +24,8 @@ use winemu_kernel::{
     PEB_ADDRESS, Process, ProcessMemory, TEB_ADDRESS, THREAD_ID, ThreadArgs,
     memory::Memory,
     registry,
-    syscall::{Action, Dispatch, Environment, SyscallTable, ThreadOperation},
+    shared_data::SharedUserData,
+    syscall::{Action, CompletionObjects, Dispatch, Environment, SyscallTable},
 };
 use winemu_pe::{Image, PAGE_SIZE};
 
@@ -32,6 +33,7 @@ pub use command::{CommandOutput, CommandRequest};
 pub use debug::{DebugSnapshot, StackFrame};
 pub use loader::Module;
 pub use winemu_backend_unicorn::{Instruction, MemoryAccess, Register};
+pub use winemu_kernel::files::{FileProperties, MountEntry};
 pub use winemu_kernel::memory::Protection;
 pub use winemu_kernel::processes::VirtualProcess;
 pub use winemu_kernel::registry::Value as RegistryValue;
@@ -93,6 +95,8 @@ pub enum Error {
     AddressSpace,
     #[error("无效的 guest 分配、提交或释放请求")]
     MemoryRequest,
+    #[error("无法挂载 {0}：Windows 路径冲突或超出虚拟盘容量")]
+    MountEntry(String),
     #[error("当前没有可执行的 guest 调用")]
     Idle,
     #[error("guest 调用正在进行")]
@@ -107,7 +111,7 @@ pub enum Error {
     Deadlock,
     #[error("当前 Windows API 模型不支持直接系统调用，RIP={0:#x}")]
     Syscall(u64),
-    #[error("原生 Windows 堆路径遇到未支持的系统服务 {number:#x}，RIP={pc:#x}，资产 {system32}")]
+    #[error("guest 调用了未支持的系统服务 {number:#x}，RIP={pc:#x}，资产 {system32}")]
     NativeSyscall {
         pc: u64,
         number: u32,
@@ -253,6 +257,7 @@ pub struct GuestRuntime {
     apis: ApiRegistry,
     phase: Phase,
     memory: Memory,
+    shared_data: SharedUserData,
     syscalls: Option<SyscallTable>,
     scheduler: Scheduler,
     dirs: Vec<PathBuf>,
@@ -273,9 +278,9 @@ pub struct GuestRuntime {
     files: winemu_kernel::files::Files,
     sections: windows::sections::Sections,
     processes: winemu_kernel::processes::Processes,
+    completions: CompletionObjects,
     desktop: windows::ui::DesktopSession,
     local_allocations: BTreeSet<u64>,
-    heap_allocations: BTreeMap<u64, u64>,
     once_owners: BTreeMap<u64, u32>,
     condition_waits: BTreeMap<u32, windows::sync::ConditionResume>,
     timers: windows::timers::Timers,
@@ -299,12 +304,14 @@ impl GuestRuntime {
         cpu.write(TRAP_BASE, &[0xcc; 4096])?;
         cpu.map(PEB_ADDRESS, PAGE_SIZE + TEB_SIZE, Prot::READ | Prot::WRITE)?;
         cpu.map(STACK_BASE, STACK_SIZE, Prot::READ | Prot::WRITE)?;
+        let shared_data = SharedUserData::install(&mut cpu)?;
         let mut runtime = Self {
             cpu,
             modules: loader::Modules::default(),
             apis: ApiRegistry::new()?,
             phase: Phase::Idle,
             memory: Memory::default(),
+            shared_data,
             syscalls: None,
             scheduler: Scheduler::new(),
             dirs: Vec::new(),
@@ -325,9 +332,9 @@ impl GuestRuntime {
             files: winemu_kernel::files::Files::default(),
             sections: windows::sections::Sections::default(),
             processes: winemu_kernel::processes::Processes::default(),
+            completions: CompletionObjects::default(),
             desktop: windows::ui::DesktopSession::default(),
             local_allocations: BTreeSet::new(),
-            heap_allocations: BTreeMap::new(),
             once_owners: BTreeMap::new(),
             condition_waits: BTreeMap::new(),
             timers: windows::timers::Timers::default(),
@@ -339,6 +346,8 @@ impl GuestRuntime {
             command_line_set: false,
         };
         Process::install(&mut runtime)?;
+        let loader_data = runtime.allocate(PAGE_SIZE, Protection::ReadWrite)?;
+        Process::install_loader_data(&mut runtime, loader_data)?;
         // CRT 工作者会直接读取 PEB.ProcessParameters，所有堆模式共享同一个进程参数块。
         let parameters = runtime.allocate(PAGE_SIZE, Protection::ReadWrite)?;
         Process::install_parameters(&mut runtime, parameters)?;
@@ -632,7 +641,6 @@ impl GuestRuntime {
     /// 释放由 allocate 或 `VirtualAlloc` 创建的完整分配。
     pub fn release(&mut self, address: u64) -> Result<(), Error> {
         self.memory.release(&mut self.cpu, address)?;
-        self.heap_allocations.remove(&address);
         Ok(())
     }
 
@@ -783,22 +791,12 @@ impl GuestRuntime {
                 registry: &mut self.registry,
                 files: &mut self.files,
                 processes: &mut self.processes,
+                completions: &mut self.completions,
                 contains_image: &|start, end| self.modules.contains_range(start, end),
                 image_base: &|address| self.modules.image_base(address),
                 clock_ms: self.scheduler.clock,
                 has_ready_thread: self.scheduler.can_yield(),
-                thread: &mut |operation| match operation {
-                    ThreadOperation::Close(handle) => {
-                        if let Some(id) = self.scheduler.thread_from_handle(handle) {
-                            self.scheduler.close(id);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    ThreadOperation::ConsumeAlert => self.scheduler.consume_alert(),
-                    ThreadOperation::Alert(id) => self.scheduler.alert_thread(id),
-                },
+                scheduler: &mut self.scheduler,
             },
         )? {
             Dispatch::Completed {
@@ -847,9 +845,8 @@ impl GuestRuntime {
     /// 派发机器停点，共享一次根调用的指令预算。
     fn drive(&mut self) -> Result<Event, Error> {
         loop {
-            if let Some(table) = &mut self.syscalls {
-                table.update_clock(&mut self.cpu, self.scheduler.clock)?;
-            }
+            self.shared_data
+                .publish_clock(&mut self.cpu, self.scheduler.clock)?;
             let thread = self.scheduler.current;
             if self.thread_start.remove(&thread) {
                 let calls = self.notifications(&self.initialized, 2);

@@ -337,7 +337,7 @@ impl Processes {
     }
 
     /// 区分 pipe 对象与文件及标准输出设备。
-    pub(crate) fn is_pipe(&self, handle: u64) -> bool {
+    pub fn is_pipe(&self, handle: u64) -> bool {
         matches!(self.handles.get(&handle), Some(Handle::Pipe { .. }))
     }
 

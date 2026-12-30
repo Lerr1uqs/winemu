@@ -19,10 +19,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 import click
 
 ASSET_ID = "windows-x64-system32"
-_REQUIRED = frozenset(("ntdll.dll",))
-_POINTER_CODEC = _REQUIRED | {"apisetschema.dll"}
-_NATIVE_HEAP = _POINTER_CODEC | {"kernel32.dll", "kernelbase.dll"}
-_ALLOWED = _NATIVE_HEAP
+_REQUIRED = frozenset(("ntdll.dll", "apisetschema.dll", "kernel32.dll", "kernelbase.dll"))
 _MANIFEST = "manifest.json"
 _MAX_FILE = 16 * 1024 * 1024
 _MAX_ARCHIVE = 32 * 1024 * 1024
@@ -88,13 +85,12 @@ class SystemLibraries:
     files: dict[str, bytes]
 
     @classmethod
-    def from_system32(cls, directory: Path, *, native_heap: bool = False) -> SystemLibraries:
-        """只从同一个 Windows 目录复制当前有明确用途的 DLL。"""
+    def from_system32(cls, directory: Path) -> SystemLibraries:
+        """从同一个 Windows 目录读取 guest 启动所需的整组系统库。"""
         files: dict[str, bytes] = {}
-        allowed = _NATIVE_HEAP if native_heap else _POINTER_CODEC
         for path in directory.iterdir():
             name = path.name.lower()
-            if name in allowed and path.is_file():
+            if name in _REQUIRED and path.is_file():
                 if name in files:
                     raise AssetError(f"System32 含有多个同名系统库：{name}")
                 files[name] = _read_limited(path, _MAX_FILE)
@@ -104,10 +100,7 @@ class SystemLibraries:
             "arch": "amd64",
             "members": {name: {"size": len(data), "sha256": _digest(data)} for name, data in files.items()},
         })
-        payload = cls.checked(manifest, files)
-        if native_heap:
-            payload.require_native_heap()
-        return payload
+        return cls.checked(manifest, files)
 
     @classmethod
     def checked(cls, manifest: bytes, files: dict[str, bytes]) -> SystemLibraries:
@@ -116,20 +109,18 @@ class SystemLibraries:
         members = metadata.get("members")
         if metadata.get("schema") != 1 or metadata.get("asset_id") != ASSET_ID or metadata.get("arch") != "amd64":
             raise AssetError("不支持的系统库清单版本或体系结构")
-        if not isinstance(members, dict) or set(members) != set(files) or not _REQUIRED <= files.keys() <= _ALLOWED:
-            raise AssetError("系统库清单必须包含 ntdll.dll，其他成员须来自系统库白名单")
+        if not isinstance(members, dict) or set(members) != set(files) or not files.keys() <= _REQUIRED:
+            raise AssetError("系统库清单与实际 DLL 成员不符")
+        if missing := _REQUIRED - files.keys():
+            raise AssetError(
+                f"启动 WinEmu 缺少系统库 {'、'.join(sorted(missing))}。请重新导入完整 System32 资产"
+            )
         for name, data in files.items():
             expected = {"size": len(data), "sha256": _digest(data)}
             if len(data) > _MAX_FILE or members[name] != expected:
                 raise AssetError(f"系统库文件大小或 SHA-256 校验失败：{name}")
             _check_dll(name, data)
         return cls(manifest, files)
-
-    def require_native_heap(self) -> None:
-        """检查当前资产是否包含真实堆路径所需的整组系统库。"""
-        missing = _NATIVE_HEAP - self.files.keys()
-        if missing:
-            raise AssetError(f"原生堆缺少系统库 {'、'.join(sorted(missing))}")
 
     @property
     def version(self) -> str:
@@ -157,7 +148,7 @@ class SystemLibraries:
             with ZipFile(io.BytesIO(bundle)) as archive:
                 entries = archive.infolist()
                 names = {entry.filename for entry in entries}
-                allowed = {_MANIFEST, *(f"System32/{name}" for name in _ALLOWED)}
+                allowed = {_MANIFEST, *(f"System32/{name}" for name in _REQUIRED)}
                 if len(entries) != len(names) or _MANIFEST not in names or not names <= allowed:
                     raise AssetError("系统库 ZIP 含有重复或非预期成员")
                 if any(entry.file_size > (4096 if entry.filename == _MANIFEST else _MAX_FILE) for entry in entries):
@@ -216,7 +207,7 @@ def _cached_payload(directory: Path) -> SystemLibraries:
     """重新验证缓存清单和它的系统库成员。"""
     system32 = directory / "System32"
     members = tuple(system32.iterdir())
-    if any(path.name not in _ALLOWED or not path.is_file() for path in members):
+    if any(path.name not in _REQUIRED or not path.is_file() for path in members):
         raise AssetError("缓存 System32 包含未登记成员")
     files = {
         member.name: _read_limited(member, _MAX_FILE)
@@ -240,17 +231,20 @@ def _active_directory(cache: Path) -> Path | None:
     return asset / installed
 
 
-def configured_system32(explicit: Path | None = None) -> Path | None:
-    """按显式路径、WINEMU_SYSTEM32 和已校验缓存顺序选择资源。"""
+def configured_system_libraries(explicit: Path | None = None) -> tuple[Path, SystemLibraries]:
+    """优先使用显式路径，其次读取环境变量或已安装缓存，并校验完整系统库。"""
     if explicit is not None:
-        return explicit
+        return explicit, SystemLibraries.from_system32(explicit)
     if directory := os.environ.get("WINEMU_SYSTEM32"):
-        return Path(directory)
-    active = _active_directory(cache_root())
-    if active is None:
-        return None
-    _cached_payload(active)
-    return active / "System32"
+        path = Path(directory)
+        return path, SystemLibraries.from_system32(path)
+    active, payload = _verified_cache(cache_root())
+    return active / "System32", payload
+
+
+def configured_system32(explicit: Path | None = None) -> Path:
+    """返回已校验的 guest 启动资产目录。"""
+    return configured_system_libraries(explicit)[0]
 
 
 def install(payload: SystemLibraries, cache: Path) -> Path:
@@ -321,17 +315,17 @@ def _verified_cache(cache: Path) -> tuple[Path, SystemLibraries]:
     """读取并校验当前选中的系统库缓存。"""
     active = _active_directory(cache)
     if active is None:
-        raise AssetError("当前缓存尚未安装 Windows x64 系统库")
+        raise AssetError("当前缓存尚未安装 Windows x64 系统库。请使用 winemu-system-libs import 或指定 System32")
     return active, _cached_payload(active)
 
 
 @_cli.command("import")
 @click.option("--system32", type=click.Path(path_type=Path, file_okay=False), required=True)
-@click.option("--native-heap", is_flag=True, help="同时导入真实堆路径所需的系统库")
+@click.option("--native-heap", is_flag=True, hidden=True, expose_value=False)
 @click.pass_obj
-def _import_command(cache: Path, system32: Path, native_heap: bool) -> None:
+def _import_command(cache: Path, system32: Path) -> None:
     """从同一份 Windows x64 System32 导入。"""
-    click.echo(install(SystemLibraries.from_system32(system32, native_heap=native_heap), cache))
+    click.echo(install(SystemLibraries.from_system32(system32), cache))
 
 
 @_cli.command("check")

@@ -138,6 +138,7 @@ pub enum Builtin {
     RegistryClose,
     FileOpen(bool),
     FileRead,
+    FileType,
     FileSize,
     FileFind(bool),
     FileFindNext,
@@ -149,22 +150,9 @@ pub enum Builtin {
     FileMappingUnmap,
     StdHandle,
     FileWrite,
-    ProcessHeap,
-    HeapAlloc,
-    HeapFree,
-    HeapReAlloc,
-    HeapSize,
-    Malloc,
-    Calloc,
-    Free,
 }
 
 impl Builtin {
-    pub const CRT_EXPORTS: &'static [(&'static str, Self)] = &[
-        ("malloc", Self::Malloc),
-        ("calloc", Self::Calloc),
-        ("free", Self::Free),
-    ];
     pub const COM_EXPORTS: &'static [(&'static str, Self)] = &[
         ("CoInitialize", Self::ComInitializeSta),
         ("CoInitializeEx", Self::ComInitialize),
@@ -381,6 +369,7 @@ impl Builtin {
         ("CreateFileA", Self::FileOpen(false)),
         ("CreateFileW", Self::FileOpen(true)),
         ("ReadFile", Self::FileRead),
+        ("GetFileType", Self::FileType),
         ("GetFileSizeEx", Self::FileSize),
         ("FindFirstFileW", Self::FileFind(false)),
         ("FindFirstFileExW", Self::FileFind(true)),
@@ -395,10 +384,5 @@ impl Builtin {
         ("OpenFileMappingW", Self::FileMappingOpen(true)),
         ("MapViewOfFile", Self::FileMappingView),
         ("UnmapViewOfFile", Self::FileMappingUnmap),
-        ("GetProcessHeap", Self::ProcessHeap),
-        ("HeapAlloc", Self::HeapAlloc),
-        ("HeapFree", Self::HeapFree),
-        ("HeapReAlloc", Self::HeapReAlloc),
-        ("HeapSize", Self::HeapSize),
     ];
 }

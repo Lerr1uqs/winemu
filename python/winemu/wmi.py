@@ -47,6 +47,7 @@ _VIRTUAL_DEVICES: dict[str, _Row] = {
         "manufacturer": "WinEmu", "product": "WinEmu Virtual Board", "serialnumber": "WINEMU-BOARD-0",
     },
     "win32_computersystemproduct": {
+        # 标准属性在没有系统 UUID 时仍返回固定格式的全零 BSTR。
         "vendor": "WinEmu", "name": "WinEmu Virtual Machine", "uuid": str(UUID(int=0)),
     },
     "win32_systemenclosure": {"manufacturer": "WinEmu", "serialnumber": "WINEMU-ENCLOSURE-0"},

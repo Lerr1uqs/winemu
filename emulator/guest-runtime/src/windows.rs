@@ -47,8 +47,6 @@ use crate::{
     scheduler::{Scheduler, WAIT_TIMEOUT, Wait, WaitResume, WaitTarget, WorkerStart},
 };
 
-const PROCESS_HEAP: u64 = 0x4000_0001;
-
 #[derive(Clone, Debug)]
 pub(crate) enum Route {
     Builtin(Builtin),
@@ -94,6 +92,12 @@ impl ApiRegistry {
                 registry.register(library, Symbol::Name(name.into()), Route::Builtin(builtin))?;
             }
         }
+        // ntdll 的同名入口依赖 Windows 装载器维护的映像索引。原生 CRT 查询 WinEmu 的模块表。
+        registry.register(
+            "ntdll.dll",
+            Symbol::Name("RtlPcToFileHeader".into()),
+            Route::Builtin(Builtin::PcToFileHeader),
+        )?;
         // 桌面 guest 的应用策略通过同一实现提供给 appcore 与对应 API-set。
         for library in [
             "kernel.appcore.dll",
@@ -110,11 +114,6 @@ impl ApiRegistry {
                 .iter()
                 .chain(Builtin::TOKEN_EXPORTS)
             {
-                registry.register(library, Symbol::Name(name.into()), Route::Builtin(builtin))?;
-            }
-        }
-        for library in ["ucrtbase.dll", "msvcrt.dll"] {
-            for &(name, builtin) in Builtin::CRT_EXPORTS {
                 registry.register(library, Symbol::Name(name.into()), Route::Builtin(builtin))?;
             }
         }
@@ -422,6 +421,14 @@ impl GuestRuntime {
         Ok(())
     }
 
+    /// 挂载一批有独立元数据的文件和目录，错误指出失败的 guest 路径。
+    pub fn mount_filesystem(&mut self, entries: &[crate::MountEntry]) -> Result<(), Error> {
+        self.require_idle()?;
+        self.files
+            .mount_entries(entries)
+            .map_err(|index| Error::MountEntry(entries[index].path.clone()))
+    }
+
     /// 从脚本预置虚拟注册表值。
     pub fn seed_registry(
         &mut self,
@@ -506,9 +513,19 @@ impl GuestRuntime {
             | Builtin::OpenInputDesktop
             | Builtin::CloseDesktop
             | Builtin::UserObjectInfo => self.desktop_api(api)?,
-            Builtin::TaskMemoryAlloc => self.heap_api(Builtin::Malloc)?,
+            // COM task memory 的兼容入口保留自己的页分配和释放约定。
+            Builtin::TaskMemoryAlloc => {
+                match self.allocate(self.win_arg(0)?.max(1), Protection::ReadWrite) {
+                    Ok(address) => address,
+                    Err(Error::MemoryRequest) => 0,
+                    Err(error) => return Err(error),
+                }
+            }
             Builtin::TaskMemoryFree => {
-                self.heap_api(Builtin::Free)?;
+                let address = self.win_arg(0)?;
+                if address != 0 {
+                    self.release(address)?;
+                }
                 0
             }
             Builtin::MemoryStatus => {
@@ -754,6 +771,7 @@ impl GuestRuntime {
                 self.file_find(api)?
             }
             Builtin::FileRead
+            | Builtin::FileType
             | Builtin::FileSize
             | Builtin::FileSeek
             | Builtin::StdHandle
@@ -762,14 +780,6 @@ impl GuestRuntime {
             | Builtin::FileMappingOpen(_)
             | Builtin::FileMappingView
             | Builtin::FileMappingUnmap => self.section_api(api)?,
-            Builtin::ProcessHeap => PROCESS_HEAP,
-            Builtin::HeapAlloc
-            | Builtin::HeapFree
-            | Builtin::HeapReAlloc
-            | Builtin::HeapSize
-            | Builtin::Malloc
-            | Builtin::Calloc
-            | Builtin::Free => self.heap_api(api)?,
             Builtin::RegistryClose => {
                 u64::from(self.registry.close(self.win_arg(0)?).err().unwrap_or(0))
             }
@@ -1482,6 +1492,15 @@ impl GuestRuntime {
     fn file_api(&mut self, api: Builtin) -> Result<u64, Error> {
         let handle = self.win_arg(0)?;
         match api {
+            Builtin::FileType => {
+                // CRT 用该返回值区分已打开的磁盘文件与管道和标准输出。
+                if self.files.size(handle).is_some() {
+                    return Ok(1);
+                }
+                if (0x3000_0001..=0x3000_0002).contains(&handle) || self.processes.is_pipe(handle) {
+                    return Ok(3);
+                }
+            }
             Builtin::StdHandle => {
                 let stream = match dword(handle) {
                     0xffff_fff5 => 1,
@@ -1591,100 +1610,6 @@ impl GuestRuntime {
         }
         self.set_last_error(6)?;
         Ok(0)
-    }
-
-    /// CRT 和 Win32 堆使用同一个 guest 内存管理器。
-    fn heap_api(&mut self, api: Builtin) -> Result<u64, Error> {
-        match api {
-            Builtin::HeapSize | Builtin::HeapReAlloc => {
-                let handle = self.win_arg(0)?;
-                let address = self.win_arg(2)?;
-                let Some(&size) = self
-                    .heap_allocations
-                    .get(&address)
-                    .filter(|_| handle == PROCESS_HEAP)
-                else {
-                    return Ok(if matches!(api, Builtin::HeapSize) {
-                        u64::MAX
-                    } else {
-                        0
-                    });
-                };
-                if matches!(api, Builtin::HeapSize) {
-                    return Ok(size);
-                }
-                self.resize_heap(
-                    address,
-                    size,
-                    self.win_arg(3)?.max(1),
-                    dword(self.win_arg(1)?),
-                )
-            }
-            Builtin::Free | Builtin::HeapFree => {
-                if matches!(api, Builtin::HeapFree) && self.win_arg(0)? != PROCESS_HEAP {
-                    self.set_last_error(6)?;
-                    return Ok(0);
-                }
-                let address = self.win_arg(if matches!(api, Builtin::Free) { 0 } else { 2 })?;
-                if address != 0 {
-                    self.release(address)?;
-                }
-                Ok(1)
-            }
-            _ => {
-                let size = match api {
-                    Builtin::Malloc => self.win_arg(0)?,
-                    Builtin::Calloc => self.win_arg(0)?.saturating_mul(self.win_arg(1)?),
-                    Builtin::HeapAlloc if self.win_arg(0)? == PROCESS_HEAP => self.win_arg(2)?,
-                    _ => {
-                        self.set_last_error(6)?;
-                        return Ok(0);
-                    }
-                };
-                let size = size.max(1);
-                match self.allocate(size, Protection::ReadWrite) {
-                    Ok(address) => {
-                        if matches!(api, Builtin::HeapAlloc) {
-                            self.heap_allocations.insert(address, size);
-                        }
-                        Ok(address)
-                    }
-                    Err(Error::MemoryRequest) => Ok(0),
-                    Err(error) => Err(error),
-                }
-            }
-        }
-    }
-
-    /// 缩小堆块时保留地址。扩容时先成功拷贝到清零的新页，再释放旧块。
-    fn resize_heap(&mut self, address: u64, old: u64, new: u64, flags: u32) -> Result<u64, Error> {
-        const HEAP_REALLOC_IN_PLACE_ONLY: u32 = 0x10;
-        if new <= old {
-            self.heap_allocations.insert(address, new);
-            return Ok(address);
-        }
-        if flags & HEAP_REALLOC_IN_PLACE_ONLY != 0 {
-            return Ok(0);
-        }
-        let target = match self.allocate(new, Protection::ReadWrite) {
-            Ok(target) => target,
-            Err(Error::MemoryRequest) => return Ok(0),
-            Err(error) => return Err(error),
-        };
-        let mut buffer = [0; PAGE_SIZE as usize];
-        for offset in (0..old).step_by(buffer.len()) {
-            let count = (old - offset).min(PAGE_SIZE) as usize;
-            if let Err(error) = self
-                .read(address + offset, &mut buffer[..count])
-                .and_then(|()| self.write(target + offset, &buffer[..count]))
-            {
-                self.release(target)?;
-                return Err(error);
-            }
-        }
-        self.release(address)?;
-        self.heap_allocations.insert(target, new);
-        Ok(target)
     }
 
     /// 解析运行时自己的 Windows 安装目录和用户目录。

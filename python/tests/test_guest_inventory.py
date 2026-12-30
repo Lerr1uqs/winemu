@@ -129,6 +129,12 @@ def test_crypto_context_checks_lifetime_and_writes_exact_length(monkeypatch: pyt
     assert emu.call(release, handle, 0) == 1
     assert emu.call(generate, handle, 8, base + 16) == 0
     assert emu.call(emu.resolve("kernel32.dll", "GetLastError")) == 6
+    emu.write(base + 32, b"api-ms-win-security-systemfunctions-l1-1-0.dll\0")
+    emu.write(base + 96, b"SystemFunction036\0")
+    library = emu.call(emu.resolve("kernel32.dll", "LoadLibraryA"), base + 32)
+    rand = emu.call(emu.resolve("kernel32.dll", "GetProcAddress"), library, base + 96)
+    assert rand and emu.call(rand, base + 16, 9) == 1
+    assert emu.read(base + 16, 9) == b"\x3c" * 9
 
 
 def test_wininet_reads_configured_http_response_and_reports_offline_endpoint() -> None:
@@ -245,6 +251,24 @@ def test_setupapi_disk_interface_and_device_instance_share_properties() -> None:
     assert emu.read(output, _integer(emu, needed)).decode("utf-16-le") == "WinEmu Virtual Disk\0"
     assert emu.call(close, handle) == 1
     assert emu.call(enum_iface, handle, 0, class_id, 0, iface) == 0
+
+    # 计算机设备有独立 Setup 类和属性，延续相同的设备信息集生命周期。
+    computer = UUID("4d36e966-e325-11ce-bfc1-08002be10318").bytes_le
+    emu.write(class_id, computer)
+    handle = emu.call(open_devices, class_id, 0, 0, 0xA)
+    enumerate_devices = emu.resolve("setupapi.dll", "SetupDiEnumDeviceInfo")
+    assert emu.call(enumerate_devices, handle, 0, device) == 1
+    assert emu.read(device + 4, 16) == computer
+    emu.write(prop + 16, pack("<I", 2))
+    assert emu.call(property_api, handle, device, prop, needed + 8, output, 256, needed, 0) == 1
+    assert emu.read(output, _integer(emu, needed)).decode("utf-16-le") == "WinEmu Virtual Computer\0"
+    emu.write(prop, UUID("83da6326-97a6-4088-9453-a1923f573b29").bytes_le + pack("<I", 101))
+    assert emu.call(property_api, handle, device, prop, needed + 8, output, 8, needed, 0) == 1
+    assert _integer(emu, needed + 8) == 0x10
+    assert _integer(emu, needed) == 8
+    assert _integer(emu, output, 8) == 132_223_104_000_000_000
+    assert emu.call(enumerate_devices, handle, 1, device) == 0
+    assert emu.call(close, handle) == 1
 
 
 def _com_method(emu: Emulator, address: int, slot: int) -> int:

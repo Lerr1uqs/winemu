@@ -9,6 +9,9 @@ use zerocopy::{
 pub(crate) const GUEST_EPOCH_FILETIME: u64 = 132_223_104_000_000_000;
 pub(crate) const TICKS_PER_MILLISECOND: u64 = 10_000;
 pub const PERFORMANCE_FREQUENCY: u64 = TICKS_PER_MILLISECOND * 1000;
+pub(crate) const ACTIVE_PROCESSOR_COUNT: u8 = 1;
+pub(crate) const ACTIVE_GROUP_COUNT: u8 = 1;
+pub(crate) const ACTIVE_PROCESSOR_MASK: u64 = 1;
 
 /// 读取固定频率的性能计数，与 guest 毫秒时钟同步推进。
 #[must_use]
@@ -124,8 +127,8 @@ impl SystemInfo {
             page_size: args.page_size.into(),
             min_address: args.minimum_address.into(),
             max_address: args.maximum_address.into(),
-            active_mask: 1.into(),
-            processor_count: 1.into(),
+            active_mask: ACTIVE_PROCESSOR_MASK.into(),
+            processor_count: u32::from(ACTIVE_PROCESSOR_COUNT).into(),
             processor_type: 8664.into(),
             allocation_granularity: args.allocation_granularity.into(),
             processor_level: U16::ZERO,
@@ -168,9 +171,45 @@ impl BasicSystemInformation {
             alignment: U32::ZERO,
             minimum_address: args.minimum_address.into(),
             maximum_address: args.maximum_address.into(),
-            processor_mask: 1.into(),
-            processor_count: 1,
+            processor_mask: ACTIVE_PROCESSOR_MASK.into(),
+            processor_count: ACTIVE_PROCESSOR_COUNT,
             tail: [0; 7],
+        }
+    }
+}
+
+/// x64 SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX 的单组记录。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+pub(crate) struct ProcessorGroupInformation {
+    relationship: U32,
+    size: U32,
+    maximum_group_count: U16,
+    active_group_count: U16,
+    reserved: [u8; 20],
+    maximum_processor_count: u8,
+    active_processor_count: u8,
+    group_reserved: [u8; 38],
+    active_processor_mask: U64,
+}
+
+impl ProcessorGroupInformation {
+    pub(crate) const RELATION_GROUP: u32 = 6;
+
+    /// 与 SYSTEM_INFO、系统基本信息和共享页使用相同的单 CPU 拓扑。
+    pub(crate) fn x64() -> Self {
+        Self {
+            relationship: Self::RELATION_GROUP.into(),
+            size: u32::try_from(size_of::<Self>())
+                .expect("处理器组结构长度")
+                .into(),
+            maximum_group_count: u16::from(ACTIVE_GROUP_COUNT).into(),
+            active_group_count: u16::from(ACTIVE_GROUP_COUNT).into(),
+            reserved: [0; 20],
+            maximum_processor_count: ACTIVE_PROCESSOR_COUNT,
+            active_processor_count: ACTIVE_PROCESSOR_COUNT,
+            group_reserved: [0; 38],
+            active_processor_mask: ACTIVE_PROCESSOR_MASK.into(),
         }
     }
 }

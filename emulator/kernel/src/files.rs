@@ -1,13 +1,30 @@
 //! 显式挂载的 Windows guest 只读文件和每个打开句柄的游标。
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
 
+const DIRECTORY: u32 = 0x10;
+const NORMAL: u32 = 0x80;
+
+/// 挂载方配置的 Windows 属性和三个 FILETIME，长度仍来自文件字节。
+#[derive(Clone, Copy, Default)]
+pub struct FileProperties {
+    pub attributes: Option<u32>,
+    pub times: [u64; 3],
+}
+
+/// 一次目录挂载中的文件或目录条目。无字节内容表示目录。
+pub struct MountEntry {
+    pub path: String,
+    pub data: Option<Vec<u8>>,
+    pub properties: FileProperties,
+}
+
 use zerocopy::{
     Immutable, IntoBytes,
-    byteorder::little_endian::{U16, U32},
+    byteorder::little_endian::{U16, U32, U64},
 };
 
 /// Windows 文件属性和时间戳的公共前缀。
@@ -15,20 +32,24 @@ use zerocopy::{
 #[repr(C)]
 pub struct FileAttributes {
     attributes: U32,
-    timestamps: [u8; 24],
+    timestamps: [U64; 3],
     size_high: U32,
     size_low: U32,
 }
 
 impl FileAttributes {
     /// 从虚拟节点的属性和数据长度构造 Windows 结构。
-    fn new(directory: bool, size: u64) -> Self {
-        let [low0, low1, low2, low3, high0, high1, high2, high3] = size.to_le_bytes();
+    fn new(directory: bool, size: u64, properties: FileProperties) -> Self {
+        let flags = if directory {
+            DIRECTORY | properties.attributes.unwrap_or(0)
+        } else {
+            properties.attributes.unwrap_or(NORMAL)
+        };
         Self {
-            attributes: (if directory { 0x10_u32 } else { 0x80 }).into(),
-            timestamps: [0; 24],
-            size_high: u32::from_le_bytes([high0, high1, high2, high3]).into(),
-            size_low: u32::from_le_bytes([low0, low1, low2, low3]).into(),
+            attributes: flags.into(),
+            timestamps: properties.times.map(U64::new),
+            size_high: U32::new((size >> 32) as u32),
+            size_low: U32::new(size as u32),
         }
     }
 
@@ -36,6 +57,16 @@ impl FileAttributes {
     #[must_use]
     pub fn flags(&self) -> u32 {
         self.attributes.get()
+    }
+
+    /// 目录允许同时携带隐藏、系统等属性。
+    fn is_directory(&self) -> bool {
+        self.flags() & DIRECTORY != 0
+    }
+
+    /// 返回创建、访问和写入时间，供 Win32 和 NT 查询共用。
+    pub(crate) fn timestamps(&self) -> [U64; 3] {
+        self.timestamps
     }
 
     /// 返回虚拟文件的完整长度，供 NT 文件信息结构复用。
@@ -56,13 +87,13 @@ pub struct FindData {
 
 impl FindData {
     /// 编码虚拟文件的目录项、长度以及 UTF-16 名称。
-    fn new(name: &str, directory: bool, size: u64) -> Self {
+    fn new(name: &str, metadata: FileAttributes) -> Self {
         let mut encoded = [U16::ZERO; 260];
         for (slot, unit) in encoded.iter_mut().take(259).zip(name.encode_utf16()) {
             *slot = unit.into();
         }
         Self {
-            metadata: FileAttributes::new(directory, size),
+            metadata,
             reserved: [0; 8],
             name: encoded,
             short_name: [U16::ZERO; 14],
@@ -70,9 +101,11 @@ impl FindData {
     }
 }
 
+#[derive(Clone)]
 struct Node {
     bytes: Arc<[u8]>,
     name: String,
+    properties: FileProperties,
 }
 
 struct OpenFile {
@@ -83,7 +116,7 @@ struct OpenFile {
 pub struct Files {
     directory: String,
     nodes: BTreeMap<String, Node>,
-    directories: BTreeSet<String>,
+    directories: BTreeMap<String, FileProperties>,
     volumes: BTreeMap<char, u64>,
     searches: BTreeMap<u64, VecDeque<FindData>>,
     handles: BTreeMap<u64, OpenFile>,
@@ -97,7 +130,7 @@ impl Default for Files {
         Self {
             directory: "C:\\".into(),
             nodes: BTreeMap::new(),
-            directories: BTreeSet::new(),
+            directories: BTreeMap::new(),
             volumes: BTreeMap::new(),
             searches: BTreeMap::new(),
             next_search: 0x3100_0000,
@@ -175,9 +208,11 @@ impl Files {
         };
         let mut ancestors = path.as_str();
         while let Some((parent, _)) = ancestors.rsplit_once('\\') {
-            if !self.directories.insert(ancestors.to_owned()) {
+            let entry = self.directories.entry(ancestors.to_owned());
+            if matches!(entry, std::collections::btree_map::Entry::Occupied(_)) {
                 break;
             }
+            entry.or_default();
             ancestors = parent;
         }
         true
@@ -198,10 +233,10 @@ impl Files {
         let Some(attributes) = self.attributes(&parent) else {
             return Err(3);
         };
-        if attributes.flags() != 0x10 {
+        if !attributes.is_directory() {
             return Err(3);
         }
-        self.directories.insert(path);
+        self.directories.insert(path, FileProperties::default());
         Ok(())
     }
 
@@ -210,6 +245,65 @@ impl Files {
         let Some(normalized) = self.path(path) else {
             return false;
         };
+        self.mount_at(normalized, path, bytes, FileProperties::default())
+    }
+
+    /// 提交一组显式条目。遇到路径冲突或配额错误时，已有文件树保持原状。
+    pub fn mount_entries(&mut self, entries: &[MountEntry]) -> Result<(), usize> {
+        // 文件内容由 Arc 共享，快照只复制映射和元数据。
+        let previous_nodes = self.nodes.clone();
+        let previous_directories = self.directories.clone();
+        for (index, entry) in entries.iter().enumerate() {
+            if !self.mount_entry(entry) {
+                self.nodes = previous_nodes;
+                self.directories = previous_directories;
+                return Err(index);
+            }
+        }
+        Ok(())
+    }
+
+    /// 在现有文件树上应用已验证的文件或目录条目。
+    fn mount_entry(&mut self, entry: &MountEntry) -> bool {
+        let Some(path) = self.path(&entry.path) else {
+            return false;
+        };
+        let mut parent = path.as_str();
+        while let Some((ancestor, _)) = parent.rsplit_once('\\') {
+            if self.nodes.contains_key(ancestor) {
+                return false;
+            }
+            parent = ancestor;
+        }
+        match &entry.data {
+            Some(data) => {
+                if self
+                    .attributes_at(&path)
+                    .is_some_and(|value| value.is_directory())
+                {
+                    return false;
+                }
+                self.mount_at(path, &entry.path, data, entry.properties)
+            }
+            None => {
+                if self.nodes.contains_key(&path) {
+                    return false;
+                }
+                self.mount_directory(&path);
+                self.directories.insert(path, entry.properties);
+                true
+            }
+        }
+    }
+
+    /// 将规范化路径、只读字节和文件属性登记到虚拟盘。
+    fn mount_at(
+        &mut self,
+        normalized: String,
+        path: &str,
+        bytes: &[u8],
+        properties: FileProperties,
+    ) -> bool {
         let drive = char::from(normalized.as_bytes()[0]);
         if let Some(&capacity) = self.volumes.get(&drive) {
             let previous = self
@@ -227,6 +321,7 @@ impl Files {
             Node {
                 bytes: Arc::from(bytes),
                 name,
+                properties,
             },
         );
         true
@@ -255,7 +350,7 @@ impl Files {
         self.volumes
             .keys()
             .map(|drive| bit(u8::try_from(*drive).expect("虚拟盘符为 ASCII")))
-            .chain(self.directories.iter().map(|path| bit(path.as_bytes()[0])))
+            .chain(self.directories.keys().map(|path| bit(path.as_bytes()[0])))
             .fold(bit(self.directory.as_bytes()[0]), |mask, drive| {
                 mask | drive
             })
@@ -297,7 +392,7 @@ impl Files {
             .ok_or(3_u32)?;
         if self
             .attributes(&directory)
-            .is_none_or(|entry| entry.flags() != 0x10)
+            .is_none_or(|entry| !entry.is_directory())
         {
             return Err(3);
         }
@@ -361,18 +456,29 @@ impl Files {
     #[must_use]
     pub fn attributes(&self, path: &str) -> Option<FileAttributes> {
         let path = self.path(path)?;
-        if let Some(node) = self.nodes.get(&path) {
-            return Some(FileAttributes::new(false, node.bytes.len() as u64));
+        self.attributes_at(&path)
+    }
+
+    /// 查询规范化路径的条目，保留原本可由子文件推导出的隐式目录。
+    fn attributes_at(&self, path: &str) -> Option<FileAttributes> {
+        if let Some(node) = self.nodes.get(path) {
+            return Some(FileAttributes::new(
+                false,
+                node.bytes.len() as u64,
+                node.properties,
+            ));
+        }
+        if let Some(&properties) = self.directories.get(path) {
+            return Some(FileAttributes::new(true, 0, properties));
         }
         let prefix = format!("{}\\", path.trim_end_matches('\\'));
-        let is_directory = self.directories.contains(&path)
-            || path.len() == 3
+        let is_directory = path.len() == 3
             || self
                 .nodes
                 .range(prefix.clone()..)
                 .next()
                 .is_some_and(|(name, _)| name.starts_with(&prefix));
-        is_directory.then(|| FileAttributes::new(true, 0))
+        is_directory.then(|| FileAttributes::new(true, 0, FileProperties::default()))
     }
 
     /// 在虚拟路径中寻找匹配的文件和目录，并返回搜索句柄。
@@ -401,14 +507,22 @@ impl Files {
             if wildcard(&mask, &name.chars().collect::<Vec<_>>()) {
                 found.entry(name).or_insert_with(|| {
                     if directory {
-                        FindData::new(name, true, 0)
+                        let properties = self
+                            .directories
+                            .get(&format!("{prefix}{name}"))
+                            .copied()
+                            .unwrap_or_default();
+                        FindData::new(name, FileAttributes::new(true, 0, properties))
                     } else {
-                        FindData::new(&node.name, false, node.bytes.len() as u64)
+                        FindData::new(
+                            &node.name,
+                            FileAttributes::new(false, node.bytes.len() as u64, node.properties),
+                        )
                     }
                 });
             }
         }
-        for path in self.directories.range(prefix.clone()..) {
+        for (path, properties) in self.directories.range(prefix.clone()..) {
             let Some(relative) = path.strip_prefix(&prefix) else {
                 break;
             };
@@ -417,9 +531,9 @@ impl Files {
             }
             let name = relative.split('\\').next().unwrap_or(relative);
             if wildcard(&mask, &name.chars().collect::<Vec<_>>()) {
-                found
-                    .entry(name)
-                    .or_insert_with(|| FindData::new(name, true, 0));
+                found.entry(name).or_insert_with(|| {
+                    FindData::new(name, FileAttributes::new(true, 0, *properties))
+                });
             }
         }
         let mut entries: VecDeque<_> = found.into_values().collect();

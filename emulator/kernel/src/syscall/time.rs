@@ -1,13 +1,12 @@
 //! NT 计时查询共用 guest 调度器的虚拟毫秒时钟。
 
-use winemu_backend_unicorn::{Machine, Prot};
+use winemu_backend_unicorn::Prot;
 
 use super::{ACCESS_VIOLATION, Action, Call, INVALID_PARAMETER};
 use crate::{
     Error,
     system::{
-        GUEST_EPOCH_FILETIME, PERFORMANCE_FREQUENCY, TICKS_PER_MILLISECOND, file_time,
-        performance_counter,
+        GUEST_EPOCH_FILETIME, PERFORMANCE_FREQUENCY, TICKS_PER_MILLISECOND, performance_counter,
     },
 };
 
@@ -27,19 +26,6 @@ pub(super) fn counter(call: &mut Call<'_>, clock_ms: u64) -> Result<u32, Error> 
             .write(frequency, &PERFORMANCE_FREQUENCY.to_le_bytes())?;
     }
     Ok(0)
-}
-
-/// 发布共享页的 InterruptTime 和 SystemTime，采用 KSYSTEM_TIME 的两个高位副本。
-pub(super) fn update_shared_page(cpu: &mut Machine, page: u64, clock_ms: u64) -> Result<(), Error> {
-    let ticks = performance_counter(clock_ms);
-    for (offset, time) in [(0x08, ticks), (0x14, file_time(clock_ms))] {
-        let mut bytes = [0; 12];
-        let value = time.to_le_bytes();
-        bytes[..8].copy_from_slice(&value);
-        bytes[8..].copy_from_slice(&value[4..]);
-        cpu.write(page + offset, &bytes)?;
-    }
-    Ok(())
 }
 
 /// 将非 alertable NT 延时换成 guest 时钟截止时间。

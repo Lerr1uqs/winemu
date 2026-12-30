@@ -2,7 +2,6 @@
 
 from collections import Counter
 from collections.abc import Iterator, Mapping
-from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
@@ -14,17 +13,17 @@ from uuid import UUID
 
 import click
 
-from winemu import Emulator, GuestSnapshot, Module, WinEmuError
+from winemu import DEFAULT_BUDGET, Emulator, FileSystem, GuestSnapshot, Module, WinEmuError
 from winemu._diagnostics import diagnostic_options
 from winemu._cli import echo_api, echo_guest, report_failure, write_json_report
 from winemu._native_heap import HeapEvidence, heap_evidence
-from winemu.system_libraries import AssetError, configured_system32
+from winemu.system_libraries import AssetError
 
 # 同时支持仓库脚本入口和 python -m cases.turing_sdk。
 if __package__:
-    from ._turing_environment import Import, MissingImport, TuringGuestFactory
+    from ._turing_environment import NATIVE_HOST_EXE, Import, MissingImport, TuringGuestFactory
 else:
-    from _turing_environment import Import, MissingImport, TuringGuestFactory
+    from _turing_environment import NATIVE_HOST_EXE, Import, MissingImport, TuringGuestFactory
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DLL = ROOT / "assets" / "TestcaseCtfTuringSDK.dll"
@@ -33,6 +32,8 @@ FACTORY_IID = UUID("2aee0867-3819-4edb-b2e6-5c0a429ee887").bytes_le
 
 
 ITEM_TABLE_RVA = 0x1B1BF8
+# 模块审计会读取完整的系统 DLL，需要比一般查询更长的用户态指令窗口。
+ITEM_BUDGETS = {3077: 3_000_000_000}
 DEVICE_STATUS_APIS = frozenset(
     (
         "kernel32.dll!GetSystemFirmwareTable",
@@ -71,12 +72,13 @@ class ItemResult:
     status: Literal["returned", "missing_api", "guest_error"]
     apis: list[str]
     device_api_results: dict[str, list[int]]
+    native_heap: HeapEvidence
+    output_length: int | None = None
     missing: str | None = None
     error: str | None = None
     guest: GuestSnapshot | None = None
     dropped_events: int = 0
     fast_fail_reason: int | None = None
-    native_heap: HeapEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -161,9 +163,7 @@ def item_functions(emu: Emulator, module: Module) -> dict[int, tuple[int, int]]:
     return items
 
 
-def audit_item(
-    emu: Emulator, item: int, entry: tuple[int, int], *, heap_asset: str | None = None
-) -> ItemResult:
+def audit_item(emu: Emulator, item: int, entry: tuple[int, int]) -> ItemResult:
     """调用真实 item 回调，保留 API 轨迹和退出状态。"""
     emu.take_events()
     function, invoke = entry
@@ -173,9 +173,12 @@ def audit_item(
     missing = None
     error = None
     guest = None
-    with emu.trace(limit=200_000) if heap_asset else nullcontext() as trace:
+    with emu.trace(limit=200_000) as trace:
         try:
-            if emu.call(invoke, function, output) != output:
+            if (
+                emu.call(invoke, function, output, budget=ITEM_BUDGETS.get(item, DEFAULT_BUDGET))
+                != output
+            ):
                 raise WinEmuError("回调没有返回 std::string 的返回区地址")
         except MissingImport as failure:
             status, missing, error = "missing_api", failure.api, str(failure)
@@ -184,16 +187,14 @@ def audit_item(
             status, error = "guest_error", str(failure)
             guest = GuestSnapshot.from_error(failure)
     events, dropped = emu.take_events()
-    evidence = None
-    if heap_asset is not None and trace is not None:
-        evidence = heap_evidence(emu, trace.instructions, events, heap_asset)
-        evidence["dropped_instructions"] = trace.dropped
-        if (
-            item == 3014
-            and status == "returned"
-            and (trace.dropped or dropped or not evidence["native_heap_executed"])
-        ):
-            status, error = "guest_error", "item 3014 缺少完整的原生堆分配和释放记录"
+    evidence = heap_evidence(emu, trace.instructions, events, emu.native_heap_asset)
+    evidence["dropped_instructions"] = trace.dropped
+    if (
+        item == 3014
+        and status == "returned"
+        and (trace.dropped or dropped or not evidence["native_heap_executed"])
+    ):
+        status, error = "guest_error", "item 3014 缺少完整的原生堆分配和释放记录"
     apis = list(dict.fromkeys(event.name for event in events if event.kind == "api" and event.name))
     device_results: dict[str, list[int]] = {}
     fast_fail = next((event.value for event in events if event.kind == "fast_fail"), None)
@@ -218,6 +219,9 @@ def audit_item(
         dropped_events=dropped,
         fast_fail_reason=fast_fail,
         native_heap=evidence,
+        output_length=struct.unpack("<Q", emu.read(output + 16, 8))[0]
+        if status == "returned"
+        else None,
     )
 
 
@@ -234,18 +238,13 @@ def audit_items(
     if item is not None:
         if item not in entries:
             raise click.BadParameter(f"SDK 没有注册 item {item}", param_hint="--item")
-        return [audit_item(initial, item, entries[item], heap_asset=initial.native_heap_asset)]
+        return [audit_item(initial, item, entries[item])]
 
     results = []
     for identifier in sorted(entries):
         emu, module = factory.create()
         emu.initialize()
-        result = audit_item(
-            emu,
-            identifier,
-            item_functions(emu, module)[identifier],
-            heap_asset=emu.native_heap_asset,
-        )
+        result = audit_item(emu, identifier, item_functions(emu, module)[identifier])
         results.append(result)
         if show_progress:
             echo_item_status(result)
@@ -276,11 +275,10 @@ def show_item(result: ItemResult) -> None:
             echo_api(name, ", ".join(f"{value:#x}" for value in values), indent="  ")
     if result.dropped_events:
         click.secho(f"丢弃事件 {result.dropped_events} 条", fg="yellow")
-    if result.native_heap is not None:
-        click.echo("原生堆入口")
-        for name, binding in result.native_heap["bindings"].items():
-            if binding["executed"]:
-                echo_api(name, f"{binding['module']} {binding['address']:#x}", indent="  ")
+    click.echo("原生堆入口")
+    for name, binding in result.native_heap["bindings"].items():
+        if binding["executed"]:
+            echo_api(name, f"{binding['module']} {binding['address']:#x}", indent="  ")
 
 
 def present_audit(
@@ -288,7 +286,7 @@ def present_audit(
     report: Path | None,
     *,
     human: bool,
-    native_pointer_codec: bool,
+    context: Mapping[str, object],
 ) -> None:
     """把同一份审计结果写入 JSON 文件或显示在终端。"""
     counts = Counter(item.status for item in results)
@@ -297,16 +295,17 @@ def present_audit(
         write_json_report(
             report,
             {
+                **context,
                 "total_items": len(results),
                 "returned_validation": "callback ABI",
-                "native_pointer_codec": native_pointer_codec,
+                "native_pointer_codec": True,
                 "counts": counts,
                 "first_missing_apis": missing,
                 "items": [
                     {
                         key: value
                         for key, value in asdict(item).items()
-                        if key not in ("native_heap", "guest") or value is not None
+                        if key != "guest" or value is not None
                     }
                     for item in results
                 ],
@@ -329,10 +328,14 @@ def present_audit(
 def turing_report_path(options: Mapping[str, object]) -> Path:
     """返回当前子命令将使用的默认报告路径。"""
     item = options.get("item")
-    if not options.get("items") and item is None:
-        return REPORTS / "turing-factory.json"
-    stem = "turing-items" if options.get("items") else f"turing-item-{item}"
-    return REPORTS / (f"{stem}-native-heap.json" if options.get("native_heap") else f"{stem}.json")
+    if options.get("items"):
+        stem = "turing-items"
+    elif item is not None:
+        stem = f"turing-item-{item}"
+    else:
+        stem = "turing-factory"
+    suffix = "-raw" if options.get("raw_system32") else ""
+    return REPORTS / f"{stem}{suffix}.json"
 
 
 @click.command(help=__doc__)
@@ -360,7 +363,16 @@ def turing_report_path(options: Mapping[str, object]) -> Path:
     type=click.Path(path_type=Path, file_okay=False),
     help="提供 Windows x64 系统库",
 )
-@click.option("--native-heap", is_flag=True, help="使用真实 kernel32 和 ntdll 的堆路径")
+@click.option("--native-heap", is_flag=True, hidden=True, expose_value=False)
+@click.option("--raw-system32", is_flag=True, help="直接装载系统依赖和执行回调，无用例 API 回调")
+@click.option(
+    "--host-exe", type=click.Path(dir_okay=False, path_type=Path), default=NATIVE_HOST_EXE
+)
+@click.option(
+    "--filesystem",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="挂载 YAML 配置的 guest 文件",
+)
 @click.option(
     "-m",
     "--human",
@@ -376,8 +388,10 @@ def main(
     item: int | None,
     report: Path | None,
     system32: Path | None,
+    raw_system32: bool,
+    host_exe: Path,
+    filesystem: Path | None,
     human: bool,
-    native_heap: bool,
 ) -> None:
     """从 PE 装载运行到工厂返回，可选验证首选基址冲突。"""
     if items and item is not None:
@@ -387,26 +401,28 @@ def main(
     except ValueError as error:
         raise click.BadParameter("需要十进制或 0x 十六进制整数", param_hint="--base") from error
 
-    system32 = configured_system32(system32)
-    if native_heap and system32 is None:
-        raise click.UsageError("--native-heap 需要 Windows x64 系统库")
-    if native_heap and not items and item is None:
-        raise click.UsageError("--native-heap 需要与 --item 或 --items 一起使用")
-    factory = TuringGuestFactory(
-        dll=dll,
-        imports=tuple(pe_imports(dll)),
-        occupant=occupy_with,
-        system32=system32,
-        base=image_base,
-        native_heap=native_heap,
-    )
+    try:
+        tree = FileSystem.from_yaml(filesystem) if filesystem is not None else None
+        factory = TuringGuestFactory(
+            dll=dll,
+            imports=tuple(pe_imports(dll)),
+            occupant=occupy_with,
+            system32=system32,
+            raw_system32=raw_system32,
+            host_exe=host_exe,
+            base=image_base,
+            filesystem=tree,
+        )
+    except (OSError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    if report is None and not human:
+        report = turing_report_path({"items": items, "item": item, "raw_system32": raw_system32})
+    context = {"raw_system32": raw_system32, "host_exe": str(host_exe) if raw_system32 else None}
     if items or item is not None:
-        if report is None and not human:
-            report = turing_report_path({"items": items, "item": item, "native_heap": native_heap})
         try:
             results = audit_items(factory, item=item, show_progress=human)
         except (AssetError, OSError, ValueError, WinEmuError) as error:
-            report_failure(error, report, human=human)
+            report_failure(error, report, human=human, context=context)
             raise click.ClickException(str(error)) from error
         if item is not None and human:
             show_item(results[0])
@@ -414,31 +430,30 @@ def main(
             results,
             report,
             human=human,
-            native_pointer_codec=system32 is not None and not native_heap,
+            context=context,
         )
         failed = sum(result.status != "returned" for result in results)
         if failed:
             raise click.ClickException(f"{failed} 项回调执行失败")
         return
 
-    if report is None and not human:
-        report = turing_report_path({})
     try:
         emu, module = factory.create()
         with emu.trace(module.base, module.base + module.size, limit=200_000) as trace:
             emu.initialize()
             calls = verify_factory(emu, module)
     except (AssetError, OSError, ValueError, WinEmuError) as error:
-        report_failure(error, report, human=human)
+        report_failure(error, report, human=human, context=context)
         raise click.ClickException(str(error)) from error
     if report is not None:
         write_json_report(
             report,
             {
+                **context,
                 "module": module.name,
                 "base": module.base,
                 "initialized": True,
-                "native_pointer_codec": system32 is not None,
+                "native_pointer_codec": True,
                 "factory_calls": [asdict(call) for call in calls],
                 "guest_instructions": len(trace.instructions),
                 "dropped_instructions": trace.dropped,

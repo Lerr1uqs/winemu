@@ -35,6 +35,7 @@ class CryptoProviders:
             "CryptAcquireContextW": self._acquire,
             "CryptGenRandom": self._random,
             "CryptReleaseContext": self._release,
+            "SystemFunction036": self._rtl_random,
         }.items():
             emulator.hook_api("advapi32.dll", name)(callback)
 
@@ -70,10 +71,19 @@ class CryptoProviders:
     def _random(self, ctx: CallContext) -> int:
         """通过宿主 CSPRNG 写出恰好 dwLen 字节。"""
         handle, size, output = (ctx.arg(i) for i in range(3))
-        size &= 0xFFFFFFFF
         if handle not in self._contexts:
             ctx.last_error = 6
             return 0
+        return self._fill_random(ctx, output, size)
+
+    def _rtl_random(self, ctx: CallContext) -> int:
+        """处理 CRT 通过 SystemFunction036 请求的不带 CSP 句柄的随机数。"""
+        return self._fill_random(ctx, ctx.arg(0), ctx.arg(1))
+
+    @staticmethod
+    def _fill_random(ctx: CallContext, output: int, size: int) -> int:
+        """共用长度校验并直接填充 guest 缓冲区。"""
+        size &= 0xFFFFFFFF
         if size > 64 * 1024 * 1024 or (size and not output):
             ctx.last_error = 87
             return 0

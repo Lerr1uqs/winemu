@@ -1,0 +1,16 @@
+id: native-wait-completion
+title: Native Wait Completion
+kind: feat
+priority: P2
+createdAt: '2026-12-30T23:52:11+08:00'
+updatedAt: '2026-12-31T00:02:31+08:00'
+affects:
+- type: component
+  id: kernel-syscall
+  change: modify
+sync:
+  appliedAt: '2026-12-31T00:02:31+08:00'
+  deltaHashes:
+    component/kernel-syscall.md:
+      07ab704a24721fd142a7a3fb90dd5d66909668f7b2de7589e7b0816f9ff66ef3
+  historyId: 772421407dab4a248728596c73ffd5e6

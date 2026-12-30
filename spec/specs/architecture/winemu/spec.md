@@ -51,25 +51,25 @@ architecture-beta
 | `VirtualAlloc`、`VirtualProtect`、`VirtualFree` | Win32 兼容入口 → kernel 虚拟内存。 |
 | 原生堆的 `NtAllocateVirtualMemory` | 真实 `ntdll` → syscall 表 → 同一个 kernel 虚拟内存组件。 |
 
-宿主脚本通过 `Emulator.mount_file()` 预置只读虚拟文件，guest 再用文件 API 打开和读取。
+宿主脚本通过 `Emulator.mount_file()` 预置单个文件，或使用 `Emulator.mount_filesystem()` 挂载 YAML 配置的只读文件树。guest 的 Win32 与 NT 文件 API 共用该文件树和元数据，见 @[component:filesystem:mounts]。
 
 ## [user-components] 用户侧与用户态组件
 
 | 位置 | 组件 | 职责 |
 | --- | --- | --- |
 | 宿主脚本 | `cases/`、`examples/`、`python/winemu/__init__.py` | 装载与调用 PE，挂载文件、配置注册表和虚拟进程，注册 API 回调和 Interceptor。运行用例默认写 JSON 报告，`--human/-m` 打开终端视图。 |
-| 宿主资产 | `python/winemu/system_libraries.py` | 从本地 System32 导入并验证真实 DLL，维护分版本的缓存。原生堆选择同一份 System32 的 `kernel32.dll`、`KernelBase.dll`、`ntdll.dll` 和 API-set 数据。 |
+| 宿主资产 | `python/winemu/system_libraries.py` | 从本地 System32 导入并验证真实 DLL，维护分版本的缓存。每次 guest 启动需要同一份 System32 的 `kernel32.dll`、`KernelBase.dll`、`ntdll.dll` 和 API-set 数据。 |
 | 宿主桥接 | `emulator/bindings/python` | 通过 PyO3 把 Python 入口接到 Rust runtime，传递回调、执行事件和错误。 |
-| Guest 用户态 | 应用 EXE、应用 DLL 和真实系统 DLL | 执行 x64 机器码。应用自带分配器在本层运行。原生堆模式下，Windows 用户态堆由真实系统库实现。 |
+| Guest 用户态 | 应用 EXE、应用 DLL 和真实系统 DLL | 执行 x64 机器码。应用自带分配器在本层运行，Windows 用户态堆由真实系统库实现。 |
 | PE 装载 | `emulator/pe`、`guest-runtime/src/loader.rs`、`tls.rs` | 解析 PE32+，映射节和页权限，应用重定位，解析按名或按序号的导入、导出转发和 API-set，准备 TLS 和 `DllMain` 初始化。 |
 | 原生系统库引导 | `guest-runtime/src/native_heap.rs` | 按 `ntdll` 的 CodeView 身份引导堆管理器，将 `RtlCreateHeap` 返回的句柄写进 PEB。 |
 | 执行编排 | `guest-runtime/src/lib.rs`、`abi.rs` | 建立 Windows x64 调用帧，处理脚本停点、断点和 Interceptor，恢复嵌套调用。 |
 | CPU 后端 | `emulator/backends/unicorn` | 执行 x64 指令，提供寄存器、上下文和页映射，报告跳板、syscall、时间片和预算等执行停点。 |
-| Win32 兼容 | `guest-runtime/src/windows.rs`、`windows/` 和 Python API 提供者 | 用 Rust 内置实现或 Python 回调处理已建模的 Win32 入口。文件、注册表等入口复用 kernel 状态，兼容堆通过 kernel 的页分配器提供缓冲区。 |
+| Win32 兼容 | `guest-runtime/src/windows.rs`、`windows/` 和 Python API 提供者 | 用 Rust 内置实现或 Python 回调处理已建模的 Win32 入口。文件、注册表等入口复用 kernel 状态，脚本缓冲区通过 kernel 页分配器提供。 |
 
 ## [api-routing] 从 PE 导入到执行入口
 
-装载时，解析器结合 API-set 映射和 `ApiRegistry`，将导入地址写到 IAT。地址可以落到真实 DLL 的导出，也可以落到 Win32 兼容跳板。原生堆模式下，指定的堆导出优先使用真实 PE 入口。
+装载时，解析器结合 API-set 映射和 `ApiRegistry`，将导入地址写到 IAT。地址可以落到真实 DLL 的导出，也可以落到 Win32 兼容跳板。进程堆导出使用真实 PE 入口。
 
 兼容跳板按 DLL 名和导出注册。例如 `kernel32.dll` / `KernelBase.dll` 提供线程、文件和内存入口，`advapi32.dll` 提供注册表和令牌入口，`ole32.dll` / `combase.dll` 提供 COM 入口。
 
@@ -99,6 +99,7 @@ architecture-beta
 | Syscall 表 | `syscall.rs` | 从已装载的 `ntdll` 导出入口读取服务号，按 Windows x64 syscall ABI 取参、写回 NTSTATUS 并恢复用户态。 |
 | 虚拟内存 | `memory.rs` | 管理 guest 地址范围的预留、提交、保护、反提交及释放。内核记录状态，Unicorn 提供实际页映射。Win32 兼容入口、Python 缓冲区和 NT 虚拟内存服务共用这份页账本。 |
 | 进程与对象 | `lib.rs`、`processes.rs`、`snapshot.rs` | 编码 PEB、TEB 与进程参数头，保存虚拟进程记录、句柄、令牌、管道、事件和快照所需的数据。guest 线程的实际调度由 runtime 管理。 |
+| 用户态共享数据 | `shared_data.rs` | 创建 guest 进程时在 `0x7ffe0000` 映射只读 `KUSER_SHARED_DATA` 页。普通堆和原生堆均在恢复 guest 执行前发布虚拟时钟的中断时间和系统时间。 |
 | 文件与注册表 | `files.rs`、`registry.rs` | 保存 guest 虚拟文件和游标，以及注册表键、值和打开的键句柄。Win32 注册表入口和原生 `NtOpenKey` 读同一个注册表实例。 |
 | 系统信息 | `system.rs` | 把 guest 地址范围、页大小和内存账本投影成 Windows 查询结构，供 Win32 与 NT 系统信息路径使用。 |
 
@@ -135,3 +136,9 @@ sequenceDiagram
 ```
 
 堆块粒度的分配和释放留在 DLL 的堆管理器里。内核面向进程地址空间和页，决定虚拟页状态。兼容模式的 `HeapAlloc` 由 runtime 内置入口处理，通过同一套内核页管理提供缓冲区。
+
+## [peb-loader-state] 用户态加载器启动状态
+
+初始化 guest 进程时，runtime 分配并填写 x64 `PEB_LDR_DATA`，随后将结构地址写入 `PEB.Ldr`。结构提供已初始化标志、三个空的循环双向链表头，以及 `ShutdownInProgress = FALSE`。真实 `ntdll` 可通过 `TEB → PEB → Ldr` 查询进程关闭状态。
+
+PE 映像仍由 runtime 的模块索引跟踪。该结构目前提供启动与运行期间的加载器状态，真实映像列表和原生加载器的模块索引未投影到这三个表头。

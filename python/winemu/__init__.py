@@ -16,9 +16,10 @@ from .com import ComServers, GuidProvider
 from .crypto_provider import CryptoProviders
 from .dxgi import DxgiInventory
 from .eventlog import EventLogEntry, EventLogs
-from .pointer_codec import install_native_pointer_codec
+from .filesystem import FileSystem
 from .services import Service, ServiceManager
 from .setupapi import SetupDevices
+from .system_libraries import configured_system_libraries
 from .tpm import TpmInventory
 from .wininet import WinInet
 from .wmi import WmiInventory
@@ -239,8 +240,14 @@ class Emulator:
         native_heap_system32: PathArg | None = None,
     ) -> None:
         """设置 guest 的 DLL 路径、环境和需要在装载前启用的提供者。"""
-        self._native = NativeRuntime()
-        self._native_heap_asset: str | None = None
+        explicit = native_heap_system32 if native_heap_system32 is not None else system32
+        directory, assets = configured_system_libraries(Path(explicit) if explicit is not None else None)
+        self._system32 = directory.resolve()
+        self._native_heap_asset = assets.version
+        search_paths = [Path(path) for path in dll_dirs]
+        if native_heap_system32 is not None and system32 is not None:
+            search_paths.append(Path(system32))
+        self._native = NativeRuntime(self._system32, search_paths)
         self._apis: list[ApiHook] = []
         self._command: Callable[[CommandRequest], CommandResult] | None = None
         self._com: ComServers | None = None
@@ -254,10 +261,6 @@ class Emulator:
         self._wmi: WmiInventory | None = None
         self._breakpoints: dict[int, BreakHook | None] = {}
         self.interceptor = Interceptor(self._native)
-        for directory in dll_dirs:
-            self._native.add_dll_directory(Path(directory))
-        if system32 is not None:
-            self._native.add_dll_directory(Path(system32))
         if environment is not None:
             for key, value in environment.items():
                 self.set_environment(key, value)
@@ -268,9 +271,6 @@ class Emulator:
         if api_sets is not None:
             for contract, host in api_sets.items():
                 self._native.api_set(contract, host)
-        # 原生堆先建立系统库状态，再让设备提供者注册跳板和分配 guest 对象。
-        if native_heap_system32 is not None:
-            self.enable_native_heap(native_heap_system32)
         self._crypto = CryptoProviders(self)
         self._wininet = WinInet(self)
         if inventory.wmi:
@@ -395,22 +395,25 @@ class Emulator:
             self._dxgi = DxgiInventory(self)
 
     def enable_native_pointer_codec(self, ntdll: PathArg) -> None:
-        """在装载调用方前，从所给 ntdll 路径配置原生指针编解码。"""
-        install_native_pointer_codec(self, ntdll)
+        """确认旧入口指定的 ntdll 正是当前 guest 用于原生编解码的映像。"""
+        module = next(module for module in self.modules if module.name == "ntdll.dll")
+        if module.path is None or not Path(ntdll).samefile(module.path):
+            raise ValueError("指针编解码使用 Emulator(system32=...) 选中的 ntdll.dll")
 
     @property
-    def native_heap_asset(self) -> str | None:
+    def system32(self) -> Path:
+        """返回当前 guest 启动时使用的系统库目录。"""
+        return self._system32
+
+    @property
+    def native_heap_asset(self) -> str:
         """返回该实例实际启用的原生堆系统库清单摘要。"""
         return self._native_heap_asset
 
     def enable_native_heap(self, system32: PathArg) -> str:
-        """在装载应用前启用真实堆，并返回用于报告的系统库清单摘要。"""
-        from .system_libraries import SystemLibraries
-
-        directory = Path(system32)
-        payload = SystemLibraries.from_system32(directory, native_heap=True)
-        self._native.enable_native_heap(directory)
-        self._native_heap_asset = payload.version
+        """为仍调用旧入口的脚本返回启动时已选定的系统库清单摘要。"""
+        if Path(system32).resolve() != self._system32:
+            raise ValueError("请在创建 guest 时通过 Emulator(system32=...) 选择系统库")
         return self._native_heap_asset
 
     def enable_deterministic_guids(self, namespace: UUID) -> None:
@@ -491,6 +494,11 @@ class Emulator:
     def mount_file(self, path: str, data: bytes) -> None:
         """将字节挂载到 guest 只读文件系统。"""
         self._native.mount_file(path, data)
+
+    def mount_filesystem(self, config: PathArg | FileSystem) -> None:
+        """从 YAML 或预先读取的快照挂载只读文件树。"""
+        tree = config if isinstance(config, FileSystem) else FileSystem.from_yaml(Path(config))
+        self._native.mount_filesystem(list(tree._entries))
 
     def set_environment(self, key: str, value: str | None) -> None:
         """修改虚拟环境变量，None 表示删除。"""
@@ -588,6 +596,6 @@ class Emulator:
 __all__ = [
     "CallContext", "CommandRequest", "CommandResult", "Emulator", "EventLogEntry", "EventRecord", "Hive", "Instruction",
     "Interceptor", "InventoryConfig", "Module", "ProcessExited", "Protection", "RegistryType", "Service", "Trace",
-    "VirtualProcess", "WinEmuError",
+    "VirtualProcess", "WinEmuError", "FileSystem",
     "DebugSession", "DebugStop", "GuestSnapshot", "MemoryAccess", "StackFrame",
 ]

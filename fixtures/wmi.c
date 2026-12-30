@@ -99,6 +99,21 @@ DWORD entry(void) {
         value.type != 8 || !equal(value.data.text, L"D:\\WinEmu Test\\System32")) return 17;
     if (VariantClear(&value) != 0 || release(row) != 0 || release(enumeration) != 0) return 18;
 
+    /* 区分类上不存在的属性，以及标准 UUID 属性存在但本机没有 UUID 的情况。 */
+    enumeration = 0;
+    statement = SysAllocString(L"SELECT UUID FROM Win32_BaseBoard");
+    if ((DWORD)query(services, wql, statement, 0, 0, &enumeration) != 0x80041031 || enumeration) return 27;
+    SysFreeString(statement);
+    statement = SysAllocString(L"SELECT UUID FROM Win32_ComputerSystemProduct");
+    if (query(services, wql, statement, 0, 0, &enumeration) != 0 || !enumeration) return 28;
+    SysFreeString(statement);
+    next = (Next)enumeration->vtable[4];
+    if (next(enumeration, -1, 1, &row, &count) != 0 || count != 1 || !row) return 29;
+    property = (Get)row->vtable[4];
+    if (property(row, L"UUID", 0, &value, &cim_type, 0) != 0 || value.type != 8 || cim_type != 8 ||
+        !equal(value.data.text, L"00000000-0000-0000-0000-000000000000")) return 30;
+    if (VariantClear(&value) != 0 || release(row) != 0 || release(enumeration) != 0) return 31;
+
     /* 检查带数字过滤的单设备查询，以及来自模型的 CIM_UINT64 表示。 */
     statement = SysAllocString(L"SELECT SerialNumber FROM Win32_DiskDrive WHERE Index=1");
     if (query(services, wql, statement, 0, 0, &enumeration) != 0 || !enumeration) return 21;

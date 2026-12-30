@@ -20,6 +20,7 @@ _MAX_BUFFER = 256 * 1024
 _HEADER = Struct(">HII")
 _CAPABILITY = Struct(">III")
 _NO_SESSIONS = 0x8001
+_READ_PUBLIC = 0x173
 _GET_CAPABILITY = 0x17A
 _TPM_PROPERTIES = 6
 # 只公开 WinEmu 测试设备实际实现的固定清单字段。
@@ -34,7 +35,7 @@ _PROPERTIES = (
 
 
 class TpmInventory:
-    """只实现本地 TBS 句柄和 TPM2_GetCapability 固定属性。"""
+    """本地 TBS 句柄、固定属性清单和未配置对象的 ReadPublic 返回。"""
 
     def __init__(self, emulator: Emulator):
         """安装虚拟 TBS 路由，句柄在当前 guest 进程中独立管理。"""
@@ -109,7 +110,10 @@ class TpmInventory:
             return _BAD_PARAMETER
 
         error, body = 0, b""
-        if code != _GET_CAPABILITY:
+        if code == _READ_PUBLIC:
+            # 虚拟 TPM 没有预置对象，句柄 1 返回标准的 TPM_RC_HANDLE。
+            error = 0x18B if size == _HEADER.size + 4 else 0x142
+        elif code != _GET_CAPABILITY:
             error = 0x143  # TPM_RC_COMMAND_CODE
         elif size != _HEADER.size + _CAPABILITY.size:
             error = 0x142  # TPM_RC_COMMAND_SIZE

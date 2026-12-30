@@ -8,7 +8,7 @@ from winemu import Emulator, WinEmuError
 from winemu._diagnostics import diagnostic_options
 from winemu._cli import echo_api, report_failure, write_json_report
 from winemu._native_heap import heap_evidence
-from winemu.system_libraries import AssetError, configured_system32
+from winemu.system_libraries import AssetError
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EXE = ROOT / "build" / "fixtures" / "native_heap.exe"
@@ -41,13 +41,9 @@ def main(system32: Path | None, exe: Path, report: Path | None, human: bool) -> 
             "找不到 PE。先运行 uv run python scripts/build_fixtures.py",
             param_hint="--exe",
         )
-    directory = configured_system32(system32)
-    if directory is None:
-        raise click.BadParameter("需要已验证的 Windows 系统库", param_hint="--system32")
-
-    emu = Emulator()
     try:
-        asset = emu.enable_native_heap(directory)
+        emu = Emulator(system32=system32)
+        asset = emu.native_heap_asset
         bootstrap, bootstrap_dropped = emu.take_events()
         fixture = emu.load(exe)
         with emu.trace(limit=200_000) as trace:

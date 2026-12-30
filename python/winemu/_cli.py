@@ -1,5 +1,6 @@
 """运行示例共用的 JSON 报告和终端 API 显示。"""
 
+from collections.abc import Mapping
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -45,10 +46,16 @@ def echo_guest(snapshot: GuestSnapshot) -> None:
     click.echo(f"  回溯结束 {snapshot.unwind_end}", err=True)
 
 
-def report_failure(error: BaseException, report: Path | None, *, human: bool) -> None:
+def report_failure(
+    error: BaseException,
+    report: Path | None,
+    *,
+    human: bool,
+    context: Mapping[str, object] | None = None,
+) -> None:
     """失败沿用成功报告的输出目的地和人类视图。"""
     if report is not None:
-        write_json_report(report, failure_payload(error), human=human)
+        write_json_report(report, {**(context or {}), **failure_payload(error)}, human=human)
     if human:
         snapshot = GuestSnapshot.from_error(error)
         if snapshot is not None:

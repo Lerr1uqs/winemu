@@ -27,7 +27,7 @@ uv run python scripts/full_test.py --keep-logs
 
 ### Windows 系统库资源
 
-WinEmu 沿用 Rundroid 的独立资源缓存。默认导入 `ntdll.dll`，用于执行真实系统库导出及指针编解码。同一 Windows 安装的 `apisetschema.dll` 用于解析 API-set，原生堆模式还需要 `kernel32.dll` 和 `kernelbase.dll`。
+WinEmu 启动需要同一份 Windows x64 System32 的 `ntdll.dll`、`kernel32.dll`、`kernelbase.dll` 和 `apisetschema.dll`。默认导入会把这四个文件安装到本地资源缓存。
 
 ```sh
 uv run winemu-system-libs import --system32 /mnt/c/Windows/System32
@@ -35,7 +35,7 @@ uv run winemu-system-libs check
 uv run python scripts/full_test.py --keep-logs
 ```
 
-Windows 上用 `C:\Windows\System32` 作为导入路径。导入检查 AMD64 PE32+ 和逐文件 SHA-256，并按清单身份安装缓存。Linux/macOS 缓存位于 `$XDG_CACHE_HOME/winemu/assets`，默认 `~/.cache/winemu/assets`。Windows 缓存位于 `%LOCALAPPDATA%\winemu\assets`，也可以用 `WINEMU_ASSETS_DIR` 覆盖。用例和全量测试依次查找 `--system32`、`WINEMU_SYSTEM32` 和已校验缓存。应用脚本可以用 `configured_system32()` 取得路径并传给 `Emulator(system32=...)`。
+Windows 上用 `C:\Windows\System32` 作为导入路径。导入检查 AMD64 PE32+ 和逐文件 SHA-256，并按清单身份安装缓存。Linux/macOS 缓存位于 `$XDG_CACHE_HOME/winemu/assets`，默认 `~/.cache/winemu/assets`。Windows 缓存位于 `%LOCALAPPDATA%\winemu\assets`，也可以用 `WINEMU_ASSETS_DIR` 覆盖。用例和 SDK 依次查找显式 System32 路径、`WINEMU_SYSTEM32` 和已校验缓存。旧的精简缓存需要重新导入。
 
 对具备分发权的资产，用 `uv run winemu-system-libs pack --output build/windows-x64-system32.zip --release-url <最终的 HTTPS Release URL>` 生成 ZIP 和锁。用 `uv run winemu-system-libs download --lock windows-x64-system32.lock.json` 安装 Release 资产，可用 `install --lock <锁文件> --bundle <ZIP>` 离线安装。锁文件固定 ZIP 大小、ZIP SHA-256 和清单 SHA-256，清单固定逐文件 SHA-256。`download` 是联网入口。
 
@@ -45,18 +45,17 @@ Windows 上用 `C:\Windows\System32` 作为导入路径。导入检查 AMD64 PE3
 
 ### 原生 Windows 堆
 
-原生堆模式在同一个 guest 内执行真实 `kernel32.dll`、`KernelBase.dll` 和 `ntdll.dll` 的堆路径。WinEmu 按真实 PE 导出和转发绑定 `GetProcessHeap`、`HeapAlloc`、`HeapFree`。原生 `ntdll.dll` 初始化并维护堆，WinEmu 在实际执行 x64 `syscall` 时处理引导和虚拟内存服务。
+每个 guest 启动时通过真实 `kernel32.dll`、`KernelBase.dll` 和 `ntdll.dll` 引导原生堆。WinEmu 按真实 PE 导出和转发绑定 `GetProcessHeap`、`HeapAlloc`、`HeapFree`。原生 `ntdll.dll` 初始化并维护堆，WinEmu 在实际执行 x64 `syscall` 时处理引导和虚拟内存服务。
 
 ```sh
-uv run winemu-system-libs import --native-heap --system32 /mnt/c/Windows/System32
 uv run python scripts/build_fixtures.py
 uv run python cases/native_heap.py
-uv run python cases/turing_sdk.py --item 3014 --native-heap -m
+uv run python cases/turing_sdk.py --item 3014 -m
 ```
 
 两个用例都支持 `--system32` 指定授权资产目录、`-m` 查看终端结果、`--report` 指定 JSON 路径。默认报告为 `build/reports/native-heap.json` 和 `build/reports/turing-item-3014-native-heap.json`。前者记录真实导出目标、堆代码执行与 syscall，后者还记录 SDK 回调的 Windows API。小块分配可能直接复用堆页，因此 syscall 证据由大块分配 fixture 验收。
 
-当前验证的 `ntdll.dll` 来自 Windows x64 `10.0.26100.7705`，CodeView PDB 身份为 `E010FE8B-E35C-4C96-1B7E-7658B5BCAE9D`，age 为 1。堆管理器的原生引导入口由这个身份选择。其他版本需要对应引导配置，未覆盖的 syscall 会报告服务号和地址。Python 脚本也可在装载目标 PE 前调用 `emu.enable_native_heap(system32)`。
+当前验证的 `ntdll.dll` 来自 Windows x64 `10.0.26100.7705`。堆管理器的原生引导入口由 CodeView PDB 身份选择。其他版本需要对应引导配置，未覆盖的 syscall 会报告服务号和地址。Python 脚本可用 `Emulator(system32=...)` 显式选择资产目录。
 
 ## 验证项目资产
 
@@ -89,20 +88,42 @@ uv run python cases/turing_sdk.py --item 3014 -m
 
 ```sh
 uv run python cases/self_testcase_qm.py
-uv run python cases/self_testcase_qm.py --native-heap --system32 /path/to/System32 \
-  --report build/reports/self-testcase-qm-native.json
+uv run python cases/self_testcase_qm.py --system32 /path/to/System32
 ```
 
-`SelfTestcaseProjectQm.dll` 的 10 个导出分别在独立 guest 中调用。用例执行 `DllMain`，核对名称和序号导出，验证 `e` 与 PE 版本资源的版本信息，并用 `z` 释放 DLL 分配的缓冲区。`a/a1/a2` 返回后继续推进 1,000 毫秒 guest 时间，让它们启动的工作线程执行。用 `--export a` 仅运行指定导出，用 `--settle-ms` 调整后台观察时长。`--settle-ms 0` 只验证导出调用。
+`SelfTestcaseProjectQm.dll` 的 10 个导出分别在独立 guest 中调用。用例执行 `DllMain`，核对名称和序号导出，验证 `e` 与 PE 版本资源，并用 `z` 释放 DLL 分配的缓冲区。默认在 `a/a1/a2` 返回后推进 86,411,000 毫秒 guest 时间，跨过首次周期定时回调，同时验证 19 类查询的调用覆盖。
 
-要跨过首次周期定时回调，可用以下指令预算再运行一次。时间由 guest 调度器推进。
+用 `--export a` 指定导出，用 `--settle-ms` 和 `--budget` 调整观察窗口和指令预算。`--settle-ms 0` 只验证导出调用。默认报告 `build/reports/self-testcase-qm.json` 包含系统库清单身份、各查询点的触发导出和 API 返回值、NT 服务返回码及动态装载失败。查询报错或返回空值时，报告保留 guest 实际观察到的结果。WinINet 使用 `configure_http_response` 配置的响应，未配置的目标会收到连接失败。
+
+### 原版系统库路径验收
+
+`--raw-system32` 使用真实 guest EXE 作为进程主映像，装载样本和它的原生系统 DLL 依赖。该模式使用 WinEmu SDK 的默认 API 路由。默认的宿主映像由 fixture 构建命令生成，也可以用 `--host-exe` 传入另一个 Windows x64 EXE。
 
 ```sh
-uv run python cases/self_testcase_qm.py --settle-ms 86411000 --budget 150000000 \
-  --report build/reports/self-testcase-qm-timers.json
+uv run python scripts/build_fixtures.py
+uv run python cases/turing_sdk.py --raw-system32 --items --system32 /path/to/System32
+uv run python cases/self_testcase_qm.py --raw-system32 --system32 /path/to/System32
 ```
 
-默认报告 `build/reports/self-testcase-qm.json` 记录直接装载的映射和初始化停点，以及配置 guest 后各导出的实际 API、NT 服务返回码与动态装载失败。合成输入用于验收环境，业务输出需要对应的输入与参考结果。WinINet 使用 `configure_http_response` 配置的响应，未配置的目标会收到连接失败。
+默认报告分别为 `build/reports/turing-items-raw.json` 和 `build/reports/self-testcase-qm-raw.json`。JSON 中的 `raw_system32` 标识验收路径。初始化或业务入口失败时，命令返回非零状态。
+
+### YAML 文件系统挂载
+
+`source` 可以是文件或目录。相对路径从 YAML 文件的位置解析。`props` 的键相对于源，`.` 表示源本身。时间字段使用 Windows FILETIME 整数。文件长度由实际字节数决定。
+
+```yaml
+mounts:
+  - source: ./qm-data
+    target: 'C:\ProgramData\Tencent\qimei'
+    props:
+      .:
+        attributes: [hidden]
+      Global.db:
+        attributes: [readonly, archive]
+        last_write_time: 132223104000000000
+```
+
+QM 和 Turing 均支持 `--filesystem filesystem.yaml`。Python 中使用 `emu.mount_filesystem("filesystem.yaml")`。
 
 ## Python 入口
 
@@ -201,7 +222,7 @@ emu = Emulator(
 - `GetAdaptersAddresses` 枚举 WinEmu 的 IPv4 回环设备，按标志提供地址和前缀链表。
 - `InventoryConfig(setupapi=True)` 提供虚拟磁盘接口和设备属性。`InventoryConfig(dxgi=True)` 用同一份 User32 显示模型提供 DXGI 工厂和适配器描述。
 - `configure_event_log()` 和 `configure_services()` 从脚本配置本地事件及服务。Win32 事件句柄保留独立读位置，服务管理器支持状态枚举和配置查询。内置进程令牌提供当前虚拟账户的 SID 和提权状态。
-- `enable_deterministic_guids()` 为该虚拟机设置可重放 GUID 命名空间。`enable_native_pointer_codec()` 从显式传入的 Windows `ntdll.dll` 路径调用原生指针编解码。编码值使用独立 guest 的进程 cookie。
+- `enable_deterministic_guids()` 为该虚拟机设置可重放 GUID 命名空间。原生指针编解码使用当前 guest 装载的 `ntdll.dll` 和进程 cookie。
 - `configure_certificate_store()` 管理 guest 证书存储。内嵌 PKCS#7 解析只读取 guest 文件，签名解析结果来自实际数据。`configure_authenticode_verifier()` 可配置 `osslsigncode` 对实际 PE 文件做离线验证，信任锚来自 `ROOT` 存储。
 - `configure_catalogs()` 可配置虚拟证书目录成员。旧版 WinTrust 目录 API 对真实 guest 文件计算成员摘要，按本地索引查找目录路径。
 
@@ -209,7 +230,7 @@ emu = Emulator(
 uv run python cases/turing_sdk.py --items --system32 /path/to/System32 --report build/turing-items.json
 ```
 
-脚本执行 DLL 注册的全部回调。默认模式下，`--system32` 为该用例提供独立 guest 中的原生指针编解码。加 `--native-heap` 启用同进程的真实堆路径。报告包含首个缺失 API、相关返回值和 TPM 指令状态。`returned` 表示回调按 ABI 返回，业务结果需要查看具体查询和协议返回值。
+脚本执行 DLL 注册的全部回调。用 `--system32` 可指定当前 guest 的真实系统库目录。报告包含堆入口、首个缺失 API、相关返回值和 TPM 指令状态。`returned` 表示回调按 ABI 返回，业务结果需要查看具体查询和协议返回值。
 
 用 `--base 0x200000000` 在相同 DLL 图中验证重定位。`--occupy-with` 会额外加载一个 DLL，用于验证冲突地址及多模块场景。进程触发 fast-fail 时，报告保留 guest 的原始失败原因。
 

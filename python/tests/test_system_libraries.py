@@ -9,16 +9,18 @@ from zipfile import ZipFile
 
 import pytest
 
+from winemu import Emulator
 from winemu.system_libraries import AssetError, SystemLibraries, configured_system32, main
 
 
 def _dll(machine: int = 0x8664) -> bytes:
     """[TEST] 创建只用于资源入口验证的最小 PE32+ DLL 头。"""
-    image = bytearray(256)
+    image = bytearray(512)
     image[:2] = b"MZ"
     struct.pack_into("<I", image, 60, 64)
     image[64:68] = b"PE\0\0"
     struct.pack_into("<H16xHH", image, 68, machine, 0x2000, 0x20B)
+    struct.pack_into("<H", image, 84, 240)
     return bytes(image)
 
 
@@ -28,7 +30,9 @@ def test_import_export_and_locked_download_use_complete_cache(tmp_path: Path, mo
     source.mkdir()
     (source / "NTDLL.DLL").write_bytes(_dll())
     (source / "apisetschema.dll").write_bytes(_dll() + b"schema")
-    (source / "kernel32.dll").write_bytes(b"not part of the asset")
+    (source / "kernel32.dll").write_bytes(_dll())
+    (source / "kernelbase.dll").write_bytes(_dll())
+    (source / "other.dll").write_bytes(b"not part of the asset")
     producer, consumer = tmp_path / "producer", tmp_path / "consumer"
     output, repeat = tmp_path / "windows.zip", tmp_path / "same.zip"
     url = "https://example.invalid/releases/download/windows-v1/windows.zip"
@@ -55,8 +59,9 @@ def test_import_export_and_locked_download_use_complete_cache(tmp_path: Path, mo
     monkeypatch.setenv("WINEMU_ASSETS_DIR", str(consumer))
     monkeypatch.delenv("WINEMU_SYSTEM32", raising=False)
     active = configured_system32()
-    assert active is not None
-    assert {member.name for member in active.iterdir()} == {"ntdll.dll", "apisetschema.dll"}
+    assert {member.name for member in active.iterdir()} == {
+        "ntdll.dll", "apisetschema.dll", "kernel32.dll", "kernelbase.dll",
+    }
     assert (active / "apisetschema.dll").read_bytes() == (source / "apisetschema.dll").read_bytes()
     assert main(["--cache", str(consumer), "check"]) == 0
     assert configured_system32(source) == source
@@ -73,6 +78,8 @@ def test_reject_wrong_machine_and_unexpected_zip_member(tmp_path: Path) -> None:
     source = tmp_path / "input"
     source.mkdir()
     (source / "ntdll.dll").write_bytes(_dll(0xAA64))
+    for name in ("kernel32.dll", "kernelbase.dll", "apisetschema.dll"):
+        (source / name).write_bytes(_dll())
     cache = tmp_path / "cache"
     assert main(["--cache", str(cache), "import", "--system32", str(source)]) == 1
     assert not cache.exists()
@@ -91,16 +98,21 @@ def test_reject_wrong_machine_and_unexpected_zip_member(tmp_path: Path) -> None:
     assert not cache.exists()
 
 
-def test_native_heap_asset_requires_the_complete_set(tmp_path: Path) -> None:
-    """[TEST] 原生堆资源要求四份 DLL，默认导入仍选择指针编解码资产。"""
+def test_guest_requires_the_complete_system32_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[TEST] 没有资产或仅提供 ntdll 时，创建 guest 明确失败。"""
+    monkeypatch.setenv("WINEMU_ASSETS_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("WINEMU_SYSTEM32", raising=False)
+    with pytest.raises(AssetError, match="尚未安装"):
+        Emulator()
     (tmp_path / "ntdll.dll").write_bytes(_dll())
-    with pytest.raises(AssetError, match="原生堆缺少系统库"):
-        SystemLibraries.from_system32(tmp_path, native_heap=True)
+    with pytest.raises(AssetError, match=r"缺少系统库 .*kernel32\.dll、kernelbase\.dll"):
+        Emulator(system32=tmp_path)
 
     for name in ("kernel32.dll", "KernelBase.dll", "apisetschema.dll"):
         (tmp_path / name).write_bytes(_dll())
-    regular = SystemLibraries.from_system32(tmp_path)
-    native = SystemLibraries.from_system32(tmp_path, native_heap=True)
-    assert set(regular.files) == {"ntdll.dll", "apisetschema.dll"}
-    assert set(native.files) == {"ntdll.dll", "apisetschema.dll", "kernel32.dll", "kernelbase.dll"}
-    assert native.version != regular.version
+    assets = SystemLibraries.from_system32(tmp_path)
+    assert set(assets.files) == {"ntdll.dll", "apisetschema.dll", "kernel32.dll", "kernelbase.dll"}
+    with pytest.raises(ValueError, match="CodeView"):
+        Emulator(system32=tmp_path)

@@ -4,6 +4,7 @@ pub mod files;
 pub mod memory;
 pub mod processes;
 pub mod registry;
+pub mod shared_data;
 pub mod snapshot;
 pub mod syscall;
 pub mod system;
@@ -49,6 +50,22 @@ struct Teb {
     tls_pointer: U64,
     peb: U64,
     last_error: U32,
+    reserved_before_activation_stack: [u8; 0x224],
+    activation_stack: ActivationContextStack,
+    reserved_after_activation_stack: [u8; 0x10],
+    activation_stack_pointer: U64,
+}
+
+/// 每个线程内嵌的 x64 ACTIVATION_CONTEXT_STACK。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct ActivationContextStack {
+    active_frame: U64,
+    frame_list_cache: ListEntry,
+    flags: U32,
+    next_cookie_sequence_number: U32,
+    stack_id: U32,
+    reserved: U32,
 }
 
 /// PEB 前缀，供典型的 `GS:[0x60]` 和 `ImageBaseAddress` 读取。
@@ -62,6 +79,41 @@ struct Peb {
     process_parameters: U64,
     subsystem_data: U64,
     process_heap: U64,
+}
+
+/// Windows x64 LIST_ENTRY。空链表的两个方向都指向表头本身。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct ListEntry {
+    forward: U64,
+    backward: U64,
+}
+
+impl ListEntry {
+    /// 用 guest 表头地址构造已初始化的空链表。
+    fn empty(head: u64) -> Self {
+        Self {
+            forward: head.into(),
+            backward: head.into(),
+        }
+    }
+}
+
+/// 原生用户态代码由 PEB.Ldr 读取的 x64 PEB_LDR_DATA。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct PebLdrData {
+    length: U32,
+    initialized: u8,
+    reserved: [u8; 3],
+    subsystem_handle: U64,
+    load_order: ListEntry,
+    memory_order: ListEntry,
+    initialization_order: ListEntry,
+    entry_in_progress: U64,
+    shutdown_in_progress: u8,
+    shutdown_padding: [u8; 7],
+    shutdown_thread_id: U64,
 }
 
 /// `RTL_USER_PROCESS_PARAMETERS` 的固定前缀，由堆引导写入新分配的零页。
@@ -128,6 +180,37 @@ impl Process {
         )
     }
 
+    /// 在开始执行 DLL 之前发布用户态加载器的初始状态。
+    pub fn install_loader_data<M: ProcessMemory>(
+        memory: &mut M,
+        address: u64,
+    ) -> Result<(), M::Error> {
+        let loader = PebLdrData {
+            length: u32::try_from(size_of::<PebLdrData>())
+                .expect("PEB_LDR_DATA 长度能放入 ULONG")
+                .into(),
+            initialized: 1,
+            reserved: [0; 3],
+            subsystem_handle: U64::ZERO,
+            load_order: ListEntry::empty(
+                address + core::mem::offset_of!(PebLdrData, load_order) as u64,
+            ),
+            memory_order: ListEntry::empty(
+                address + core::mem::offset_of!(PebLdrData, memory_order) as u64,
+            ),
+            initialization_order: ListEntry::empty(
+                address + core::mem::offset_of!(PebLdrData, initialization_order) as u64,
+            ),
+            entry_in_progress: U64::ZERO,
+            shutdown_in_progress: 0,
+            shutdown_padding: [0; 7],
+            shutdown_thread_id: U64::ZERO,
+        };
+        memory.write_process(address, loader.as_bytes())?;
+        let field = PEB_ADDRESS + core::mem::offset_of!(Peb, loader) as u64;
+        memory.write_process(field, &address.to_le_bytes())
+    }
+
     /// 在已清零的 guest 缓冲区填入进程参数头，再发布 `PEB.ProcessParameters`。
     pub fn install_parameters<M: ProcessMemory>(
         memory: &mut M,
@@ -152,6 +235,10 @@ impl Process {
         memory: &mut M,
         args: ThreadArgs,
     ) -> Result<(), M::Error> {
+        // 原生激活上下文查询会先解引用 TEB 中的栈指针，再检查是否存在活动帧。
+        let activation_stack = args.teb + core::mem::offset_of!(Teb, activation_stack) as u64;
+        let frame_cache = activation_stack
+            + core::mem::offset_of!(ActivationContextStack, frame_list_cache) as u64;
         let teb = Teb {
             exception_list: u64::MAX.into(),
             stack_base: args.stack_base.into(),
@@ -165,6 +252,17 @@ impl Process {
             tls_pointer: U64::ZERO,
             peb: PEB_ADDRESS.into(),
             last_error: U32::ZERO,
+            reserved_before_activation_stack: [0; 0x224],
+            activation_stack: ActivationContextStack {
+                active_frame: U64::ZERO,
+                frame_list_cache: ListEntry::empty(frame_cache),
+                flags: U32::ZERO,
+                next_cookie_sequence_number: U32::ZERO,
+                stack_id: U32::ZERO,
+                reserved: U32::ZERO,
+            },
+            reserved_after_activation_stack: [0; 0x10],
+            activation_stack_pointer: activation_stack.into(),
         };
         memory.write_process(args.teb, teb.as_bytes())
     }

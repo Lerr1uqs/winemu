@@ -14,6 +14,7 @@ from winemu import (
     CallContext,
     Emulator,
     EventLogEntry,
+    FileSystem,
     InventoryConfig,
     Module,
     Service,
@@ -24,6 +25,7 @@ from winemu import (
 Import: TypeAlias = tuple[str, Symbol]
 
 _GUEST_DIRECTORY = r"C:\winemu"
+NATIVE_HOST_EXE = Path(__file__).resolve().parents[1] / "build" / "fixtures" / "native_system.exe"
 _INVENTORY = InventoryConfig(wmi=True, tpm=True, setupapi=True, dxgi=True)
 _GUID_NAMESPACE = UUID("06bd0ed0-f713-4da1-95ac-9fbe45a1908f")
 
@@ -77,7 +79,6 @@ class _Win32Startup:
             ("GetEnvironmentStringsW", self.environment_block),
             ("FreeEnvironmentStringsW", self.free_environment_block),
             ("GetModuleFileNameW", self.module_filename),
-            ("GetFileType", self.file_type),
             ("GetACP", self.code_page),
             ("IsValidCodePage", self.valid_code_page),
             ("AreFileApisANSI", self.ansi_file_api),
@@ -122,14 +123,6 @@ class _Win32Startup:
             ctx.last_error = 122
             return capacity
         return length
-
-    def file_type(self, ctx: CallContext) -> int:
-        """标准输出和错误输出对应 WinEmu 的捕获通道。"""
-        std_handle = self._emulator.resolve("kernel32.dll", "GetStdHandle")
-        if ctx.arg(0) in (ctx.call(std_handle, 0xFFFFFFF5), ctx.call(std_handle, 0xFFFFFFF4)):
-            return 3
-        ctx.last_error = 6
-        return 0
 
     @staticmethod
     def code_page(_ctx: CallContext) -> int:
@@ -290,15 +283,37 @@ class TuringGuestFactory:
     occupant: Path | None = None
     system32: Path | None = None
     base: int | None = None
-    native_heap: bool = False
     virtual_clock: bool = False
+    filesystem: FileSystem | None = None
+    raw_system32: bool = False
+    host_exe: Path = NATIVE_HOST_EXE
+
+    def load_host(self, emu: Emulator) -> None:
+        """为 DLL 验收先装入真实主映像，提供 PEB.ImageBaseAddress。"""
+        if not self.host_exe.is_file():
+            raise ValueError(
+                f"缺少 guest 宿主 EXE {self.host_exe}，请构建 fixture 或指定 --host-exe"
+            )
+        image = emu.load(self.host_exe, initialize=False)
+        if image.is_dll:
+            raise ValueError("--host-exe 必须是 Windows EXE")
 
     def create(self) -> tuple[Emulator, Module]:
         """准备进程环境并装载 SDK，调用方决定何时执行初始化。"""
+        if self.raw_system32:
+            # 测试输入仍可在 guest 中打开，所有 API 路由由 WinEmu 自身决定。
+            emu = Emulator(system32=self.system32)
+            self.load_host(emu)
+            emu.mount_file(rf"{_GUEST_DIRECTORY}\{self.dll.name}", self.dll.read_bytes())
+            if self.filesystem is not None:
+                emu.mount_filesystem(self.filesystem)
+            if self.occupant is not None:
+                emu.load(self.occupant)
+            return emu, emu.load(self.dll, initialize=False, base=self.base)
         emu = Emulator(
             command_line=rf"{_GUEST_DIRECTORY}\fixture.exe",
             inventory=_INVENTORY,
-            native_heap_system32=self.system32 if self.native_heap else None,
+            system32=self.system32,
         )
         emu.configure_volume("C:", 64 * 1024 * 1024)
         emu.enable_deterministic_guids(_GUID_NAMESPACE)
@@ -324,11 +339,16 @@ class TuringGuestFactory:
         )
         emu.configure_certificate_store("ROOT", ())
         emu.mount_file(rf"{_GUEST_DIRECTORY}\{self.dll.name}", self.dll.read_bytes())
+        # 模块枚举和文件名查询把启动系统库映射到同一虚拟目录，供 SDK 重新打开。
+        for module in emu.modules:
+            if module.path is not None:
+                path = Path(module.path)
+                emu.mount_file(rf"{_GUEST_DIRECTORY}\{path.name}", path.read_bytes())
         if self.occupant is not None:
             emu.mount_file(rf"{_GUEST_DIRECTORY}\{self.occupant.name}", self.occupant.read_bytes())
+        if self.filesystem is not None:
+            emu.mount_filesystem(self.filesystem)
+        if self.occupant is not None:
             emu.load(self.occupant)
-        if self.system32 is not None and not self.native_heap:
-            emu.enable_native_pointer_codec(self.system32 / "ntdll.dll")
-
         _TuringWin32(emu, self.dll.name).register(self.imports, virtual_clock=self.virtual_clock)
         return emu, emu.load(self.dll, initialize=False, base=self.base)
