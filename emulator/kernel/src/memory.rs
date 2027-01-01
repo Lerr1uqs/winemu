@@ -5,6 +5,29 @@ use std::collections::BTreeMap;
 use winemu_backend_unicorn::{Machine, Prot, SharedMemory};
 use winemu_pe::{PAGE_SIZE, page_align};
 
+/// 单次进程复制支持的最大 guest 缓冲区。
+pub const PROCESS_COPY_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// 复制调用入口已限制长度的 guest 缓冲区，核对完整源和目的范围。
+pub fn copy_process_memory(
+    cpu: &mut Machine,
+    source: u64,
+    destination: u64,
+    size: u64,
+) -> Result<bool, Error> {
+    if size == 0 {
+        return Ok(true);
+    }
+    if !cpu.allows_access(source, size, Prot::READ)?
+        || !cpu.allows_access(destination, size, Prot::WRITE)?
+    {
+        return Ok(false);
+    }
+    let mut bytes = vec![0; usize::try_from(size).map_err(|_| Error::MemoryRequest)?];
+    cpu.read(source, &mut bytes)?;
+    cpu.write(destination, &bytes)?;
+    Ok(true)
+}
 pub const MIN_USER_ADDRESS: u64 = 0x1_0000;
 const SCRATCH_BASE: u64 = 0x7200_0000_0000;
 pub(crate) const SCRATCH_END: u64 = SCRATCH_BASE + 64 * 1024 * 1024 * 1024;
@@ -173,6 +196,7 @@ impl Memory {
         protection: Protection,
         backing: &SharedMemory,
         offset: usize,
+        top_down: bool,
     ) -> Result<u64, Error> {
         self.reserve_region(
             cpu,
@@ -182,7 +206,7 @@ impl Memory {
                 protection,
                 commit: true,
                 alignment: 0x1_0000,
-                top_down: false,
+                top_down,
             },
             Some((backing, offset)),
         )

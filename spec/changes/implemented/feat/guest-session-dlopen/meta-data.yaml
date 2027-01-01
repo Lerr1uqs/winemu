@@ -1,0 +1,16 @@
+id: guest-session-dlopen
+title: Guest Session Dlopen
+kind: feat
+priority: P2
+createdAt: '2027-01-01T02:52:39+08:00'
+updatedAt: '2027-01-01T03:10:01+08:00'
+affects:
+- type: architecture
+  id: winemu
+  change: modify
+sync:
+  appliedAt: '2027-01-01T03:10:01+08:00'
+  deltaHashes:
+    architecture/winemu.md:
+      8a229089473c8c20aace8416483750dad10e0e2dc1ca8171e81f11f51dff6877
+  historyId: 85fa6ab829a64a0786de297486c787c9

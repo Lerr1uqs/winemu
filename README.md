@@ -97,10 +97,9 @@ uv run python cases/self_testcase_qm.py --system32 /path/to/System32
 
 ### 原版系统库路径验收
 
-`--raw-system32` 使用真实 guest EXE 作为进程主映像，装载样本和它的原生系统 DLL 依赖。该模式使用 WinEmu SDK 的默认 API 路由。默认的宿主映像由 fixture 构建命令生成，也可以用 `--host-exe` 传入另一个 Windows x64 EXE。
+`--raw-system32` 通过 `Emulator.dlopen()` 装载样本和它的原生系统 DLL 依赖。WinEmu 在会话里提供内置主映像，并使用 SDK 的默认 API 路由。`--host-exe` 可覆盖内置映像。
 
 ```sh
-uv run python scripts/build_fixtures.py
 uv run python cases/turing_sdk.py --raw-system32 --items --system32 /path/to/System32
 uv run python cases/self_testcase_qm.py --raw-system32 --system32 /path/to/System32
 ```

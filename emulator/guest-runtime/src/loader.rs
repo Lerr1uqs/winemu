@@ -7,7 +7,7 @@ use std::{
 };
 
 use winemu_backend_unicorn::{Machine, Prot};
-use winemu_kernel::memory::MIN_USER_ADDRESS;
+use winemu_kernel::{memory::MIN_USER_ADDRESS, syscall::ImageMapping};
 use winemu_pe::{DelayImport, Export, Image, Symbol, page_align};
 
 use crate::{Error, TRAP_BASE, windows::ApiRegistry};
@@ -44,6 +44,7 @@ struct PlannedImage {
 #[derive(Default)]
 pub(crate) struct Modules {
     images: BTreeMap<String, LoadedImage>,
+    load_order: Vec<String>,
     pub(crate) main: Option<u64>,
 }
 
@@ -102,6 +103,14 @@ impl Modules {
     /// 返回映射页所属 PE 的装载基址。
     pub(crate) fn image_base(&self, address: u64) -> Option<u64> {
         self.image_at(address).map(|image| image.module.base)
+    }
+
+    /// 返回地址所属模块所保留的完整 PE 映像范围。
+    pub(crate) fn image_mapping(&self, address: u64) -> Option<ImageMapping> {
+        self.image_at(address).map(|image| ImageMapping {
+            base: image.module.base,
+            size: image.module.size,
+        })
     }
 
     /// 定位指令所属模块、已知导出和当前 Windows x64 函数范围。
@@ -166,6 +175,14 @@ impl Modules {
             .collect()
     }
 
+    /// 返回发现顺序，供 PEB 的加载顺序链使用。
+    pub(crate) fn in_load_order(&self) -> Vec<Module> {
+        self.load_order
+            .iter()
+            .map(|name| self.images[name].module.clone())
+            .collect()
+    }
+
     /// 查询模块的 PE TLS 模板和回调表。
     pub(crate) fn tls(&self, name: &str) -> Option<&winemu_pe::Tls> {
         self.images.get(name)?.tls.as_ref()
@@ -217,7 +234,7 @@ impl Modules {
         plan.link()?;
         let mut order = Vec::new();
         plan.visit(&root, &mut BTreeSet::new(), &mut order);
-        self.publish(cpu, plan.images)?;
+        self.publish(cpu, plan.images, plan.discovery_order)?;
         Ok((module, order))
     }
 
@@ -240,7 +257,7 @@ impl Modules {
         for dependency in dependencies {
             plan.visit(&dependency, &mut seen, &mut order);
         }
-        self.publish(cpu, plan.images)?;
+        self.publish(cpu, plan.images, plan.discovery_order)?;
         Ok((address, order))
     }
 
@@ -249,6 +266,7 @@ impl Modules {
         &mut self,
         cpu: &mut Machine,
         images: BTreeMap<String, PlannedImage>,
+        discovery_order: Vec<String>,
     ) -> Result<(), Error> {
         // 发布前已完成 IAT 预检查。依赖图和映射顺序固定，循环依赖也可以互相绑定。
         for planned in images.values() {
@@ -270,6 +288,7 @@ impl Modules {
                 },
             );
         }
+        self.load_order.extend(discovery_order);
         Ok(())
     }
 }

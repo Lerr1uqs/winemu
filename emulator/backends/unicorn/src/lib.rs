@@ -12,6 +12,12 @@ use unicorn_engine::{
     Arch, Context, HookType, MemType, Mode, UcHookId, Unicorn, X86Insn, uc_error,
 };
 pub use unicorn_engine::{Prot, RegisterX86 as Register};
+use zerocopy::IntoBytes;
+
+// 单独保留一页给 x64 的段描述表，和进程、线程的用户内存分开。
+const GDT_BASE: u64 = 0x7000_1000_0000;
+const USER_DATA_SEGMENT: u64 = 0x2b;
+const USER_CODE_SEGMENT: u64 = 0x33;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -134,6 +140,7 @@ impl Machine {
             debug_left: None,
         };
         let mut uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_64, control)?;
+        Self::install_user_segments(&mut uc)?;
         uc.reg_write(Register::GS_BASE, teb)?;
         uc.reg_write(Register::EFLAGS, 2)?;
         let initial = uc.context_init()?;
@@ -226,6 +233,30 @@ impl Machine {
             shared_views: BTreeMap::new(),
             next_watch: 0,
         })
+    }
+
+    /// 配置 Windows x64 用户态代码和栈段，让原版上下文捕获及 IRETQ 使用合法选择子。
+    fn install_user_segments(uc: &mut Unicorn<'_, Control>) -> Result<(), Error> {
+        let entries = [
+            0_u64,
+            0,
+            0,
+            0,
+            0,
+            0x00cf_f300_0000_ffff,
+            0x00af_fb00_0000_ffff,
+        ]
+        .map(u64::to_le_bytes);
+        uc.mem_map(GDT_BASE, 4096, Prot::READ)?;
+        uc.mem_write(GDT_BASE, entries.as_bytes())?;
+        // uc_x86_mmr 的 selector 和对齐占首字，随后是 base、limit 和 flags。
+        let gdtr = [0_u64, GDT_BASE, size_of_val(&entries) as u64 - 1];
+        uc.reg_write_long(Register::GDTR, gdtr.as_bytes())?;
+        uc.reg_write(Register::CS, USER_CODE_SEGMENT)?;
+        for segment in [Register::SS, Register::DS, Register::ES] {
+            uc.reg_write(segment, USER_DATA_SEGMENT)?;
+        }
+        Ok(())
     }
 
     /// 恢复独立入口调用的 CPU 初始状态，并设置整次调用共享的预算。

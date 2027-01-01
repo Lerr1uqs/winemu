@@ -186,6 +186,119 @@ def test_ip_helper_returns_guest_relative_adapter_chain() -> None:
     assert emu.read(output + 72, 8) == bytes(8)
 
 
+def test_dlopen_prepares_main_image_and_shared_session(pe_images: Path) -> None:
+    """[TEST] 从单 DLL 建立会话，使用实际 PE 主映像并执行 TLS 和 DllMain。"""
+    emu = Emulator()
+    with pytest.raises(ValueError, match="dlopen 的 path"):
+        emu.dlopen(pe_images / "native_system.exe")
+    assert all(image.is_dll for image in emu.modules)
+    module = emu.dlopen(pe_images / "tls_fixture.dll")
+    host = emu.start_session()
+    assert not host.is_dll and host.path is None
+    assert emu.read(host.base, 2) == b"MZ"
+    emu.take_events()
+    assert emu.dlopen(pe_images / "tls_fixture.dll").base == module.base
+    events, _ = emu.take_events()
+    assert not any(event.kind == "module_loaded" for event in events)
+    assert emu.call(emu.resolve(module, "TlsProcessValue")) == 32
+    assert emu.call(emu.resolve("kernel32.dll", "GetModuleHandleW"), 0) == host.base
+    scratch = emu.allocate(64)
+    query = emu.resolve("ntdll.dll", "NtQueryInformationProcess")
+    assert emu.call(query, 0xFFFF_FFFF_FFFF_FFFF, 0, scratch, 48, 0) == 0
+    peb = unpack("<Q", emu.read(scratch + 8, 8))[0]
+    loader = unpack("<Q", emu.read(peb + 0x18, 8))[0]
+    first = unpack("<Q", emu.read(loader + 0x10, 8))[0]
+    assert unpack("<Q", emu.read(first + 0x30, 8))[0] == host.base
+    length, path = unpack("<H6xQ", emu.read(first + 0x48, 16))
+    assert emu.read(path, length).decode("utf-16-le").endswith(r"\winemu-host.exe")
+
+
+def test_native_csr_connect_creates_read_only_session_views() -> None:
+    """[TEST] 真实 ntdll 客户端完成 CSR 连接，获得可读取的会话共享地址。"""
+    emu = Emulator()
+    emu.start_session()
+    scratch = emu.allocate(1024)
+    emu.write(scratch, r"\Windows".encode("utf-16-le") + bytes(2))
+    connect = emu.resolve("ntdll.dll", "CsrClientConnectToServer")
+    assert emu.call(connect, scratch, 1, scratch + 48, 8, scratch + 672) == 0
+    assert emu.call(connect, scratch, 3, scratch + 64, 584, scratch + 672) == 0
+    _, server_info, handle_table, entry_size = unpack("<QQQI", emu.read(scratch + 64, 28))
+    assert server_info and handle_table and entry_size == 32
+    assert emu.read(handle_table, entry_size) == bytes(entry_size)
+    events, dropped = emu.take_events()
+    assert dropped == 0
+    calls = {event.name: event.value for event in events if event.kind == "syscall"}
+    for name in ("NtOpenSection", "NtConnectPort", "NtMapViewOfSection", "NtAlpcSendWaitReceivePort"):
+        assert calls[name] == 0
+
+
+def test_native_user32_registers_session_message_and_clipboard_format() -> None:
+    """[TEST] 原版 User32 完成会话初始化，两个名称入口使用同一个窗口站。"""
+    emu = Emulator()
+    library = emu.system32 / "user32.dll"
+    if not library.is_file():
+        pytest.skip("需要完整 System32 的原版 user32.dll")
+    user32 = emu.dlopen(library)
+    message = emu.resolve(user32, "RegisterWindowMessageW")
+    clipboard = emu.resolve(user32, "RegisterClipboardFormatW")
+    atom = emu.resolve("kernel32.dll", "GlobalFindAtomW")
+    data = emu.allocate(128)
+    emu.write(data, "WinEmu Clipboard\0".encode("utf-16-le"))
+    registered = emu.call(message, data)
+    assert 0xC000 <= registered <= 0xFFFF
+    emu.write(data, "winemu clipboard\0".encode("utf-16-le"))
+    assert emu.call(clipboard, data) == registered
+    assert emu.call(atom, data) == 0
+    events, _ = emu.take_events()
+    native = {event.name for event in events if event.kind == "syscall"}
+    assert {"NtAlpcSendWaitReceivePort", "NtGdiInit2", "NtUserRegisterWindowMessage"} <= native
+
+
+def test_native_setupapi_enumerates_empty_guest_devices() -> None:
+    """[TEST] 原版 SetupAPI 从 DeviceApi 获取空设备集，可枚举到正常结束。"""
+    emu = Emulator()
+    library = emu.system32 / "setupapi.dll"
+    if not library.is_file():
+        pytest.skip("需要完整 System32 的原版 setupapi.dll")
+    setupapi = emu.dlopen(library)
+    open_devices = emu.resolve(setupapi, "SetupDiGetClassDevsW")
+    enumerate_device = emu.resolve(setupapi, "SetupDiEnumDeviceInfo")
+    cleanup = emu.resolve(setupapi, "SetupDiDestroyDeviceInfoList")
+    emu.take_events()
+    device_set = emu.call(open_devices, 0, 0, 0, 0x06)
+    assert 0 < device_set < 0xFFFFFFFFFFFFFFFF
+    data = emu.allocate(32)
+    emu.write(data, pack("<I", 32))
+    assert emu.call(enumerate_device, device_set, 0, data) == 0
+    assert emu.call(emu.resolve("kernel32.dll", "GetLastError")) == 259
+    assert emu.call(cleanup, device_set) == 1
+    assert any(e.kind == "syscall" and e.name == "NtDeviceIoControlFile" and e.value == 0 for e in emu.take_events()[0])
+
+
+def test_native_display_queries_without_wddm() -> None:
+    """[TEST] 原版 User32 和 D3DKMT 从同一个会话读取无驱动的显示状态。"""
+    emu = Emulator()
+    library = emu.system32 / "user32.dll"
+    if not library.is_file():
+        pytest.skip("需要完整 System32 的原版 user32.dll")
+    user32 = emu.dlopen(library)
+    data = emu.allocate(128)
+    sizes = emu.resolve(user32, "GetDisplayConfigBufferSizes")
+    assert emu.call(sizes, 2, data, data + 4) == 50
+    device = emu.resolve(user32, "DisplayConfigGetDeviceInfo")
+    emu.write(data, pack("<IIQI", 1, 84, 0, 0))
+    assert emu.call(device, data) == 50
+
+    # 大小探测和正式枚举都返回零项，调用方的数组保持原值。
+    enumerate_adapters = emu.resolve("win32u.dll", "NtGdiDdDDIEnumAdapters2")
+    emu.write(data, pack("<I4xQ", 4, 0))
+    assert emu.call(enumerate_adapters, data) == 0
+    assert emu.read(data, 16) == bytes(16)
+    emu.write(data, pack("<I4xQ", 4, data + 16) + b"\xa5" * 32)
+    assert emu.call(enumerate_adapters, data) == 0
+    assert emu.read(data, 48) == pack("<I4xQ", 0, data + 16) + b"\xa5" * 32
+
+
 def test_windows_process(pe_images: Path) -> None:
     """[TEST] 验证依赖图、DLL 初始化、线程、虚拟栈及完整观测链路。"""
     emu = Emulator(environment={"MODE": "test"}, command_line="winemu fixture", current_directory=r"C:\assets")
@@ -367,6 +480,254 @@ def test_native_integration_services(native_integration: tuple[Emulator, Path]) 
     assert emu.read(scratch + 280, 4) == pack("<I", 27)
 
 
+def test_native_multiple_wait_consumes_only_satisfied_objects() -> None:
+    """[TEST] WaitAll 无法满足时保留自动事件信号，WaitAny 返回原始索引。"""
+    emu = Emulator()
+    data = emu.allocate(64)
+    event = emu.resolve("kernel32.dll", "CreateEventW")
+    set_event = emu.resolve("kernel32.dll", "SetEvent")
+    wait = emu.resolve("ntdll.dll", "NtWaitForMultipleObjects")
+    first, second = emu.call(event, 0, 0, 1, 0), emu.call(event, 0, 0, 0, 0)
+    emu.write(data, pack("<QQq", first, second, 0))
+    assert emu.call(wait, 2, data, 0, 0, data + 16) == 0x102
+    assert emu.call(wait, 2, data, 1, 0, data + 16) == 0
+    assert emu.call(wait, 2, data, 1, 0, data + 16) == 0x102
+    assert emu.call(set_event, second) == 1
+    assert emu.call(wait, 2, data, 1, 0, data + 16) == 1
+    assert emu.call(set_event, first) == emu.call(set_event, second) == 1
+    assert emu.call(wait, 2, data, 0, 0, data + 16) == 0
+    assert emu.call(wait, 2, data, 1, 0, data + 16) == 0x102
+
+
+def test_native_semaphore_wait_consumes_counts() -> None:
+    """[TEST] 实际 ntdll 和 Win32 等待共享信号量的同一计数。"""
+    emu = Emulator()
+    data = emu.allocate(64)
+    create = emu.resolve("ntdll.dll", "NtCreateSemaphore")
+    release = emu.resolve("ntdll.dll", "NtReleaseSemaphore")
+    query = emu.resolve("ntdll.dll", "NtQuerySemaphore")
+    wait = emu.resolve("ntdll.dll", "NtWaitForSingleObject")
+    win_wait = emu.resolve("kernel32.dll", "WaitForSingleObject")
+    close = emu.resolve("ntdll.dll", "NtClose")
+    assert emu.call(create, data, 0x1F0003, 0, 0, 2) == 0
+    handle = unpack("<Q", emu.read(data, 8))[0]
+    assert emu.call(wait, handle, 0, data + 8) == 0x102
+    emu.write(data + 8, pack("<q", -10_000))
+    assert emu.call(wait, handle, 0, data + 8) == 0x102
+    assert emu.call(release, handle, 2, data + 16) == 0
+    assert unpack("<I", emu.read(data + 16, 4)) == (0,)
+    assert emu.call(release, handle, 1, 0) == 0xC0000047
+    assert emu.call(wait, handle, 0, 0) == 0
+    assert emu.call(query, handle, 0, data + 24, 8, data + 32) == 0
+    assert unpack("<III", emu.read(data + 24, 12)) == (1, 2, 8)
+    assert emu.call(win_wait, handle, 0) == 0
+    assert emu.call(close, handle) == 0
+    assert emu.call(wait, handle, 0, data + 8) == 0xC0000008
+
+
+def test_native_key_name_and_change_notification(native_integration: tuple[Emulator, Path]) -> None:
+    """[TEST] 原生键路径可重新打开，Win32 修改能触发一次性 NT 通知。"""
+    emu, _ = native_integration
+    data = emu.allocate(512)
+    path = r"\REGISTRY\MACHINE\SOFTWARE\WINEMU\INTEGRATION".encode("utf-16-le")
+    emu.write(data + 32, pack("<H6xQ", len(path), data + 96))
+    emu.write(data + 48, pack("<I4xQQI4xQQ", 48, 0, data + 32, 0x40, 0, 0))
+    emu.write(data + 96, path)
+    open_key = emu.resolve("ntdll.dll", "NtOpenKeyEx")
+    query = emu.resolve("ntdll.dll", "NtQueryKey")
+    notify = emu.resolve("ntdll.dll", "NtNotifyChangeKey")
+    close = emu.resolve("ntdll.dll", "NtClose")
+    assert emu.call(open_key, data, 0x13, data + 48, 0) == 0
+    handle = unpack("<Q", emu.read(data, 8))[0]
+    assert emu.call(query, handle, 3, 0, 0, data + 8) == 0xC0000023
+    assert unpack("<I", emu.read(data + 8, 4)) == (len(path) + 4,)
+    assert emu.call(query, handle, 3, data + 192, 4, data + 8) == 0x80000005
+    assert emu.call(query, handle, 3, data + 192, len(path) + 4, data + 8) == 0
+    assert emu.read(data + 192, len(path) + 4) == pack("<I", len(path)) + path
+
+    create_event = emu.resolve("kernel32.dll", "CreateEventW")
+    wait = emu.resolve("kernel32.dll", "WaitForSingleObject")
+    set_value = emu.resolve("advapi32.dll", "RegSetValueExA")
+    event = emu.call(create_event, 0, 0, 1, 0)
+    iosb = data + 320
+    assert emu.call(notify, handle, event, 0, 0, iosb, 4, 0, 0, 0, 1) == 0x103
+    assert emu.call(wait, event, 0) == 0x102
+    emu.write(data + 336, b"Value\0")
+    emu.write(data + 344, pack("<I", 20))
+    assert emu.call(set_value, handle, data + 336, 0, 4, data + 344, 4) == 0
+    assert emu.call(wait, event, 0) == 0
+    assert emu.read(iosb, 16) == bytes(16)
+    assert emu.call(set_value, handle, data + 336, 0, 4, data + 344, 4) == 0
+    assert emu.call(wait, event, 0) == 0x102
+    assert emu.call(notify, handle, event, 0, 0, iosb, 4, 0, 0, 0, 1) == 0x103
+    assert emu.call(close, handle) == emu.call(wait, event, 0) == 0
+    assert unpack("<I", emu.read(iosb, 4)) == (0x10B,)
+    assert emu.call(close, event) == 0
+
+
+def test_native_effective_token_projects_current_user() -> None:
+    """[TEST] 有效线程令牌回退到主令牌，两个接口返回同一份 SID。"""
+    emu = Emulator()
+    data = emu.allocate(128)
+    native_query = emu.resolve("ntdll.dll", "NtQueryInformationToken")
+    native_thread = 0xFFFF_FFFF_FFFF_FFFB
+    native_effective = 0xFFFF_FFFF_FFFF_FFFA
+    assert emu.call(native_query, native_thread, 1, data, 64, data + 64) == 0xC000007C
+    assert emu.call(native_query, native_effective, 1, 0, 0, data + 64) == 0xC0000023
+    assert unpack("<I", emu.read(data + 64, 4)) == (44,)
+    assert emu.call(native_query, native_effective, 1, data, 44, data + 64) == 0
+    assert unpack("<Q", emu.read(data, 8)) == (data + 16,)
+    sid = emu.read(data + 16, 28)
+    open_token = emu.resolve("advapi32.dll", "OpenProcessToken")
+    win_query = emu.resolve("advapi32.dll", "GetTokenInformation")
+    assert emu.call(open_token, 0xFFFF_FFFF_FFFF_FFFF, 8, data + 72) == 1
+    handle = unpack("<Q", emu.read(data + 72, 8))[0]
+    assert emu.call(win_query, handle, 1, data, 44, data + 64) == 1
+    assert emu.read(data + 16, 28) == sid
+    assert emu.call(emu.resolve("ntdll.dll", "NtClose"), handle) == 0
+
+
+def test_native_open_section_shares_win32_object() -> None:
+    """[TEST] NT 打开 Win32 命名映射，公开句柄可独立关闭。"""
+    emu = Emulator()
+    data = emu.allocate(512)
+    create = emu.resolve("kernel32.dll", "CreateFileMappingW")
+    map_view = emu.resolve("kernel32.dll", "MapViewOfFile")
+    open_section = emu.resolve("ntdll.dll", "NtOpenSection")
+    map_section = emu.resolve("ntdll.dll", "NtMapViewOfSection")
+    unmap = emu.resolve("ntdll.dll", "NtUnmapViewOfSection")
+    close = emu.resolve("ntdll.dll", "NtClose")
+    current_process = 0xFFFF_FFFF_FFFF_FFFF
+    win_name = "WinEmuSection\0".encode("utf-16-le")
+    name = r"\BaseNamedObjects\WinEmuSection".encode("utf-16-le")
+    emu.write(data + 32, win_name)
+    emu.write(data + 80, pack("<H6xQ", len(name), data + 160))
+    emu.write(data + 96, pack("<I4xQQI4xQQ", 48, 0, data + 80, 0x40, 0, 0))
+    emu.write(data + 160, name)
+    assert emu.call(open_section, data, 4, data + 96) == 0xC0000034
+    handle = emu.call(create, current_process, 0, 4, 0, 4096, data + 32)
+    assert handle
+    assert emu.call(open_section, data, 4, data + 96) == 0
+    other = unpack("<Q", emu.read(data, 8))[0]
+    assert other != handle
+    write_view = emu.call(map_view, handle, 2, 0, 0, 4096)
+    assert emu.call(map_section, other, current_process, data + 8, 0, 0, 0, data + 16, 2, 0, 4) == 0xC0000022
+    assert emu.call(map_section, other, current_process, data + 8, 0, 0, 0, data + 16, 2, 0, 2) == 0
+    read_view, size = unpack("<QQ", emu.read(data + 8, 16))
+    assert size == 4096
+    assert write_view and read_view and write_view != read_view
+    emu.write(write_view, b"section")
+    assert emu.read(read_view, 7) == b"section"
+    assert emu.call(close, handle) == emu.call(close, other) == 0
+    assert emu.call(unmap, current_process, write_view) == emu.call(unmap, current_process, read_view) == 0
+    assert emu.call(open_section, data, 4, data + 96) == 0xC0000034
+
+    # 匿名 section 可用 Win32 建立视图，关闭句柄后仍保留 backing。
+    create_section = emu.resolve("ntdll.dll", "NtCreateSection")
+    emu.write(data + 24, pack("<Q", 4096))
+    assert emu.call(create_section, data, 0xF001F, 0, data + 24, 4, 0x08000000, 0) == 0
+    handle = unpack("<Q", emu.read(data, 8))[0]
+    address = emu.call(map_view, handle, 4, 0, 0, 0)
+    assert address and emu.read(address, 8) == bytes(8)
+    assert emu.call(close, handle) == emu.call(unmap, current_process, address) == 0
+
+
+def test_native_win32_global_atom_reference_counts() -> None:
+    """[TEST] 真实 Win32 和 NT atom 入口共享系统表及引用计数。"""
+    emu = Emulator()
+    data = emu.allocate(128)
+    name = "WinEmu Atom".encode("utf-16-le")
+    alias = "WINEMU ATOM".encode("utf-16-le")
+    emu.write(data, name + bytes(2))
+    emu.write(data + 32, alias)
+    add = emu.resolve("kernel32.dll", "GlobalAddAtomW")
+    find = emu.resolve("ntdll.dll", "NtFindAtom")
+    add_ex = emu.resolve("ntdll.dll", "NtAddAtomEx")
+    delete = emu.resolve("ntdll.dll", "NtDeleteAtom")
+    atom = emu.call(add, data)
+    assert 0xC000 <= atom <= 0xFFFF
+    assert emu.call(add_ex, data + 32, len(alias), data + 64, 0) == 0
+    assert unpack("<H", emu.read(data + 64, 2)) == (atom,)
+    assert emu.call(delete, atom) == 0
+    assert emu.call(find, data + 32, len(alias), data + 64) == 0
+    assert emu.call(delete, atom) == 0
+    assert emu.call(find, data + 32, len(alias), data + 64) == 0xC0000034
+
+
+def test_native_cng_configuration_notification_device() -> None:
+    """[TEST] CNG 通知以同一 guest 的事件和设备句柄注册及注销。"""
+    emu = Emulator()
+    data = emu.allocate(512)
+    path = r"\Device\KsecDD".encode("utf-16-le")
+    emu.write(data + 32, pack("<H6xQ", len(path), data + 96))
+    emu.write(data + 48, pack("<I4xQQI4xQQ", 48, 0, data + 32, 0x40, 0, 0))
+    emu.write(data + 96, path)
+    open_file = emu.resolve("ntdll.dll", "NtOpenFile")
+    control = emu.resolve("ntdll.dll", "NtDeviceIoControlFile")
+    close = emu.resolve("ntdll.dll", "NtClose")
+    event = emu.call(emu.resolve("kernel32.dll", "CreateEventW"), 0, 0, 0, 0)
+    assert emu.call(open_file, data, 0xC0100000, data + 48, data + 8, 3, 0x20) == 0
+    device = unpack("<Q", emu.read(data, 8))[0]
+    request = data + 160
+    descriptors = (0, 2**64 - 1, 0, 2**64 - 1, 2**64 - 1, 2**64 - 1, 0, 2**64 - 1, 2**64 - 1, 0, 2**64 - 1)
+    emu.write(request, pack("<II12Q", 0x1A2B3C4D, 0x10500, *descriptors, event))
+    assert emu.call(control, device, 0, 0, 0, data + 8, 0x390400, request, 104, data + 272, 8) == 0
+    assert emu.read(data + 8, 16) == bytes(16)
+    assert emu.call(emu.resolve("kernel32.dll", "WaitForSingleObject"), event, 0) == 0x102
+    emu.write(request + 4, pack("<I", 0x10501))
+    assert emu.call(control, device, 0, 0, 0, data + 8, 0x390400, request, 104, data + 272, 8) == 0
+    assert emu.call(close, device) == emu.call(close, event) == 0
+    assert emu.call(control, device, 0, 0, 0, data + 8, 0x390400, request, 104, data + 272, 8) == 0xC0000008
+
+
+def test_native_tls_and_module_introspection() -> None:
+    """[TEST] 已装载的系统映像公开 System32 路径，原版 TLS 读写真实线程槽。"""
+    emu = Emulator()
+    kernelbase = next(module for module in emu.modules if module.name == "kernelbase.dll")
+    data = emu.allocate(512)
+    get_path = emu.resolve("kernel32.dll", "GetModuleFileNameW")
+    length = emu.call(get_path, kernelbase.base, data, 256)
+    assert emu.read(data, length * 2).decode("utf-16-le").lower() == r"c:\windows\system32\kernelbase.dll"
+    current_process = 0xFFFF_FFFF_FFFF_FFFF
+    query = emu.resolve("ntdll.dll", "NtQueryVirtualMemory")
+    read = emu.resolve("ntdll.dll", "NtReadVirtualMemory")
+    assert emu.call(query, current_process, kernelbase.base + 128, 6, data, 24, data + 24) == 0
+    base, size, flags, written = unpack("<QQI4xQ", emu.read(data, 32))
+    assert (base, size, flags, written) == (kernelbase.base, kernelbase.size, 0, 24)
+    assert emu.call(read, current_process, base, data, 2, data + 24) == 0
+    assert emu.read(data, 2) == b"MZ"
+    assert unpack("<Q", emu.read(data + 24, 8)) == (2,)
+    assert emu.call(read, current_process, 0, data, 2, data + 24) == 0x8000000D
+    assert unpack("<Q", emu.read(data + 24, 8)) == (0,)
+    tls_alloc = emu.resolve("kernelbase.dll", "TlsAlloc")
+    tls_set = emu.resolve("kernelbase.dll", "TlsSetValue")
+    tls_get = emu.resolve("kernelbase.dll", "TlsGetValue")
+    first, second = emu.call(tls_alloc), emu.call(tls_alloc)
+    assert 0 <= first < second < 64
+    assert emu.call(tls_set, first, 0x1234) == 1
+    assert emu.call(tls_get, first) == 0x1234
+    assert emu.call(tls_get, second) == 0
+    tls_free = emu.resolve("kernelbase.dll", "TlsFree")
+    assert emu.call(tls_free, first) == 1
+    assert emu.call(tls_alloc) == first
+    assert emu.call(tls_get, first) == 0
+
+
+def test_native_rtl_version_matches_win32_system_version() -> None:
+    """[TEST] 原版 RtlGetVersion 从 PEB 与共享页读到与 Win32 一致的版本。"""
+    emu = Emulator()
+    data = emu.allocate(1024)
+    native = emu.resolve("ntdll.dll", "RtlGetVersion")
+    win32 = emu.resolve("kernel32.dll", "GetVersionExW")
+    for address in (data, data + 512):
+        emu.write(address, pack("<I", 284))
+    assert emu.call(native, data) == 0
+    assert emu.call(win32, data + 512) == 1
+    assert unpack("<5I", emu.read(data, 20)) == (284, 10, 0, 26100, 2)
+    assert emu.read(data, 20) == emu.read(data + 512, 20)
+    assert emu.read(data + 282, 1) == emu.read(data + 512 + 282, 1) == b"\x01"
+
+
 def test_native_threadpool_reads_peb_loader_state() -> None:
     """[TEST] 按 x64 布局检查加载器数据，观察真实 ntdll 读取关闭标志。"""
     emu = Emulator()
@@ -378,7 +739,14 @@ def test_native_threadpool_reads_peb_loader_state() -> None:
     assert unpack("<IB", emu.read(loader, 5)) == (0x58, 1)
     for offset in (0x10, 0x20, 0x30):
         head = loader + offset
-        assert unpack("<QQ", emu.read(head, 16)) == (head, head)
+        current, tail = unpack("<QQ", emu.read(head, 16))
+        previous = head
+        for _ in emu.modules:
+            assert current != head
+            following, back = unpack("<QQ", emu.read(current, 16))
+            assert back == previous
+            previous, current = current, following
+        assert current == head and previous == tail
 
     # 在当前样本的线程池读取关闭标志时暂停，直接检查其 guest 访存。
     shutdown = loader + 0x48
@@ -407,20 +775,39 @@ def test_native_query_finds_empty_activation_context_stack() -> None:
 
 
 def test_native_processor_groups_match_shared_data() -> None:
-    """[TEST] 用真实 ntdll 执行两阶段查询，核对单处理器拓扑。"""
+    """[TEST] 用真实 ntdll 比对处理器组、NUMA 节点与共享页的拓扑。"""
     emu = Emulator()
     data = emu.allocate(128)
-    emu.write(data, pack("<I", 6))
+    emu.write(data, pack("<I", 4))
     query = emu.resolve("ntdll.dll", "NtQuerySystemInformationEx")
     assert emu.call(query, 107, data, 4, 0, 0, data + 4) == 0xC0000004
     size = unpack("<I", emu.read(data + 4, 4))[0]
     assert size == 80
     assert emu.call(query, 107, data, 4, data + 16, size, data + 4) == 0
     group = emu.read(data + 16, size)
-    assert unpack("<IIHH", group[:12]) == (6, size, 1, 1)
+    assert unpack("<IIHH", group[:12]) == (4, size, 1, 1)
     assert group[32:34] == b"\1\1"
     assert unpack("<Q", group[72:80]) == (1,)
     assert unpack("<IB", emu.read(0x7FFE03C0, 5)) == (1, 1)
+
+    # NUMA 扩展请求与普通请求返回同一节点，包含活动组的有效掩码。
+    numa = pack("<III18xHQH6x", 1, 48, 0, 1, 1, 0)
+    for relationship in (1, 6):
+        emu.write(data, pack("<I", relationship))
+        assert emu.call(query, 107, data, 4, 0, 0, data + 4) == 0xC0000004
+        assert emu.read(data + 4, 4) == pack("<I", len(numa))
+        assert emu.call(query, 107, data, 4, data + 16, len(numa), data + 4) == 0
+        assert emu.read(data + 16, len(numa)) == numa
+    query_map = emu.resolve("ntdll.dll", "NtQuerySystemInformation")
+    assert emu.call(query_map, 55, 0, 0, data + 4) == 0xC0000004
+    assert emu.read(data + 4, 4) == pack("<I", 4)
+    emu.write(data + 16, b"\xa5" * 16)
+    assert emu.call(query_map, 55, data + 16, 16, data + 4) == 0
+    assert emu.read(data + 4, 4) == pack("<I", 4)
+    assert emu.read(data + 16, 16) == pack("<I", 0) + b"\xa5" * 12
+    assert emu.call(query_map, 55, data + 16, 24, data + 4) == 0
+    assert emu.read(data + 4, 4) == pack("<I", 24)
+    assert emu.read(data + 16, 24) == pack("<I4xQH6x", 0, 1, 0)
 
 
 def test_native_completion_ports_and_wait_packet_lifetime() -> None:
@@ -448,6 +835,201 @@ def test_native_completion_ports_and_wait_packet_lifetime() -> None:
     assert emu.call(close, port) == 0
     assert emu.call(close, packet) == 0
     assert emu.call(close, packet) == 0xC0000008
+
+
+def test_native_timer2_publishes_wait_completion() -> None:
+    """[TEST] 原生 Timer2 可等待，完成包经过通知、取消和重用。"""
+    emu = Emulator()
+    data = emu.allocate(128)
+    create = emu.resolve("ntdll.dll", "NtCreateTimer2")
+    arm = emu.resolve("ntdll.dll", "NtSetTimer2")
+    cancel = emu.resolve("ntdll.dll", "NtCancelTimer2")
+    port_create = emu.resolve("ntdll.dll", "NtCreateIoCompletion")
+    packet_create = emu.resolve("ntdll.dll", "NtCreateWaitCompletionPacket")
+    associate = emu.resolve("ntdll.dll", "NtAssociateWaitCompletionPacket")
+    cancel_packet = emu.resolve("ntdll.dll", "NtCancelWaitCompletionPacket")
+    remove = emu.resolve("ntdll.dll", "NtRemoveIoCompletion")
+    wait = emu.resolve("kernel32.dll", "WaitForSingleObject")
+    sleep = emu.resolve("kernel32.dll", "Sleep")
+    close = emu.resolve("ntdll.dll", "NtClose")
+    assert emu.call(create, data, 0, 0, 8, 0x100002) == 0
+    assert emu.call(port_create, data + 8, 0x1F0003, 0, 1) == 0
+    assert emu.call(packet_create, data + 16, 1, 0) == 0
+    timer, port, packet = unpack("<QQQ", emu.read(data, 24))
+    due, period = data + 24, data + 32
+    emu.write(due, pack("<qq", -100_000, 100_000))
+    assert emu.call(wait, timer, 0) == 258
+    assert emu.call(arm, timer, due, period, 0) == 0
+    assert emu.call(wait, timer, 30) == 0
+    assert emu.call(wait, timer, 0) == 258
+
+    key, context, result, poll, already = (data + 40, data + 48, data + 56, data + 72, data + 80)
+    assert emu.call(associate, packet, port, timer, 13, 14, 0, 15, already) == 0
+    assert emu.read(already, 1) == b"\0"
+    assert emu.call(remove, port, key, context, result, poll) == 0x102
+    emu.call(sleep, 10)
+    assert emu.call(cancel_packet, packet, 0) == 0x103
+    assert emu.call(remove, port, key, context, result, poll) == 0
+    assert unpack("<QQI4xQ", emu.read(key, 32)) == (13, 14, 0, 15)
+
+    # 完成端口的阻塞等待也能让时钟直接前进到关联定时器的下一次到期。
+    timeout = data + 88
+    emu.write(timeout, pack("<q", -300_000))
+    assert emu.call(associate, packet, port, timer, 21, 22, 0, 23, already) == 0
+    assert emu.call(remove, port, key, context, result, timeout) == 0
+    assert unpack("<QQI4xQ", emu.read(key, 32)) == (21, 22, 0, 23)
+
+    # 取消待处理的绑定及周期定时器后，等待不会向端口投递。
+    assert emu.call(associate, packet, port, timer, 1, 2, 0, 3, already) == 0
+    assert emu.call(cancel_packet, packet, 1) == 0
+    assert emu.call(cancel, timer, 0) == 0
+    assert emu.call(cancel_packet, packet, 1) == 0xC0000120
+    assert emu.call(wait, timer, 20) == 258
+    assert emu.call(remove, port, key, context, result, poll) == 0x102
+    assert emu.call(remove, port, key, context, result, timeout) == 0x102
+    assert all(emu.call(close, handle) == 0 for handle in (timer, packet, port))
+
+
+def test_native_wait_completion_observes_event_state() -> None:
+    """[TEST] 置位事件会向关联端口投递，手动复位事件可立即再次关联。"""
+    emu = Emulator()
+    data = emu.allocate(96)
+    create = emu.resolve("kernel32.dll", "CreateEventW")
+    signal = emu.resolve("ntdll.dll", "NtSetEvent")
+    reset = emu.resolve("ntdll.dll", "NtResetEvent")
+    port_create = emu.resolve("ntdll.dll", "NtCreateIoCompletion")
+    packet_create = emu.resolve("ntdll.dll", "NtCreateWaitCompletionPacket")
+    associate = emu.resolve("ntdll.dll", "NtAssociateWaitCompletionPacket")
+    remove = emu.resolve("ntdll.dll", "NtRemoveIoCompletion")
+    event = emu.call(create, 0, 1, 0, 0)
+    assert emu.call(port_create, data, 0x1F0003, 0, 1) == 0
+    assert emu.call(packet_create, data + 8, 1, 0) == 0
+    port, packet = unpack("<QQ", emu.read(data, 16))
+    assert emu.call(associate, packet, port, event, 7, 8, 0, 9, data + 64) == 0
+    assert emu.read(data + 64, 1) == b"\0"
+    assert emu.call(signal, event, 0) == 0
+    assert emu.call(remove, port, data + 16, data + 24, data + 32, data + 48) == 0
+    assert unpack("<QQI4xQ", emu.read(data + 16, 32)) == (7, 8, 0, 9)
+    assert emu.call(associate, packet, port, event, 7, 8, 0, 9, data + 64) == 0
+    assert emu.read(data + 64, 1) == b"\1"
+    assert emu.call(reset, event, data + 68) == 0
+    assert unpack("<I", emu.read(data + 68, 4)) == (1,)
+
+
+def test_native_etw_registers_notification_event_and_provider() -> None:
+    """[TEST] 原生 ETW 通知事件和 provider 句柄使用 guest 对象生命周期。"""
+    emu = Emulator()
+    data = emu.allocate(512)
+    trace = emu.resolve("ntdll.dll", "NtTraceControl")
+    create = emu.resolve("kernel32.dll", "CreateEventW")
+    close = emu.resolve("ntdll.dll", "NtClose")
+    event = emu.call(create, 0, 0, 0, 0)
+    size = data + 8
+    emu.write(data, pack("<I", event))
+    assert emu.call(trace, 0x1B, data, 4, 0, 0, size) == 0
+    assert emu.call(trace, 0x1B, data, 4, 0, 0, size) == 0xC0000001
+
+    registration = data + 16
+    guid = bytes(range(16))
+    emu.write(registration, guid + pack("<IHH", 3, 1, 0))
+    assert emu.call(trace, 0x0F, registration, 160, registration, 160, size) == 0
+    handle = unpack("<Q", emu.read(registration + 24, 8))[0]
+    assert handle and emu.read(registration, 16) == guid
+    assert unpack("<I", emu.read(size, 4)) == (160,)
+    assert emu.call(trace, 0x10, 0, 0, registration, 160, size) == 0x8000001A
+    assert emu.call(close, handle) == 0
+    assert emu.call(close, handle) == 0xC0000008
+
+
+def test_native_worker_factory_launches_guest_threads(native_integration: tuple[Emulator, Path]) -> None:
+    """[TEST] 原生 worker factory 关联端口并通过调度器执行真实 guest 入口。"""
+    emu, path = native_integration
+    dll = emu.load(path)
+    entry = emu.resolve(dll, "DebugLeaf")
+    scratch = emu.allocate(256)
+    create_port = emu.resolve("ntdll.dll", "NtCreateIoCompletion")
+    create = emu.resolve("ntdll.dll", "NtCreateWorkerFactory")
+    query = emu.resolve("ntdll.dll", "NtQueryInformationWorkerFactory")
+    configure = emu.resolve("ntdll.dll", "NtSetInformationWorkerFactory")
+    close = emu.resolve("ntdll.dll", "NtClose")
+    yield_thread = emu.resolve("ntdll.dll", "NtYieldExecution")
+    post = emu.resolve("ntdll.dll", "NtSetIoCompletion")
+    take_work = emu.resolve("ntdll.dll", "NtWaitForWorkViaWorkerFactory")
+    release_worker = emu.resolve("ntdll.dll", "NtReleaseWorkerFactoryWorker")
+    current_process = 0xFFFF_FFFF_FFFF_FFFF
+    assert emu.call(create_port, scratch, 0x1F0003, 0, 1) == 0
+    port = unpack("<Q", emu.read(scratch, 8))[0]
+    worker = (current_process, entry, scratch + 16, 2, 0x100000, 0x1000)
+    assert emu.call(create, scratch + 8, 0xF00FF, 0, 0, *worker) == 0xC0000008
+    assert emu.call(create, scratch + 8, 0xF00FF, 0, port, *worker) == 0
+    handle = unpack("<Q", emu.read(scratch + 8, 8))[0]
+    assert handle and handle != port
+    # 批量等待从工厂持有的同一个端口按 FIFO 取包，公开句柄可提前关闭。
+    assert emu.call(post, port, 1, 2, 0, 9) == 0
+    assert emu.call(post, port, 3, 4, 0xC000000D, 0) == 0
+    assert emu.call(close, port) == 0
+    assert emu.call(take_work, handle, scratch + 64, 2, scratch + 48, 0) == 0
+    assert unpack("<I", emu.read(scratch + 48, 4)) == (2,)
+    assert unpack("<QQI4xQQQI4xQ", emu.read(scratch + 64, 64)) == (1, 2, 0, 9, 3, 4, 0xC000000D, 0)
+    info = scratch + 64
+    assert emu.call(query, handle, 7, info, 120, scratch + 192) == 0
+    assert unpack("<I", emu.read(scratch + 192, 4)) == (120,)
+    assert unpack("<7I", emu.read(info + 32, 28)) == (0, 0, 2, 0, 0, 0, 0)
+    assert unpack("<QQ", emu.read(info + 72, 16)) == (entry, scratch + 16)
+    assert unpack("<QQ", emu.read(info + 96, 16)) == (0x100000, 0x1000)
+
+    # 提高最低线程数只会排入 guest 线程，真正的代码由调度器执行。
+    emu.write(scratch + 24, pack("<I", 3))
+    assert emu.call(configure, handle, 4, scratch + 24, 4) == 0xC000000D
+    emu.write(scratch + 24, pack("<I", 1))
+    assert emu.call(configure, handle, 4, scratch + 24, 4) == 0
+    assert emu.call(yield_thread) == 0
+    assert unpack("<Q", emu.read(scratch + 16, 8)) == (1,)
+    assert emu.call(query, handle, 7, info, 120, 0) == 0
+    assert unpack("<7I", emu.read(info + 32, 28)) == (0, 1, 2, 0, 0, 0, 0)
+
+    # 唤醒包通过工厂保留的端口传递，取包后扣减挂起计数。
+    assert emu.call(release_worker, handle) == 0
+    assert emu.call(query, handle, 7, info, 120, 0) == 0
+    assert unpack("<I", emu.read(info + 56, 4)) == (1,)
+    assert emu.call(take_work, handle, info, 1, scratch + 48, 0) == 0
+    assert unpack("<I", emu.read(scratch + 48, 4)) == (1,)
+    assert emu.read(info, 32) == bytes(32)
+    assert emu.call(query, handle, 7, info, 120, 0) == 0
+    assert unpack("<I", emu.read(info + 56, 4)) == (0,)
+    assert emu.call(close, handle) == 0
+    assert emu.call(query, handle, 7, info, 120, 0) == 0xC0000008
+
+
+def test_native_threadpool_submits_and_runs_work() -> None:
+    """[TEST] 由原版 ntdll 入队、启动 guest worker、等待回调并释放工作项。"""
+    emu = Emulator()
+    emu.start_session()
+    data = emu.allocate(32)
+    callback = emu.allocate(4096)
+    # 回调从 RDX 取上下文，递增执行计数并把 TEB.ClientId.UniqueThread 写回。
+    emu.write(callback, bytes.fromhex("ff 02 65 48 8b 04 25 48 00 00 00 48 89 42 08 c3"))
+    emu.protect(callback, 4096, Protection.READ_EXECUTE)
+    allocate = emu.resolve("ntdll.dll", "TpAllocWork")
+    post = emu.resolve("ntdll.dll", "TpPostWork")
+    wait = emu.resolve("ntdll.dll", "TpWaitForWork")
+    release = emu.resolve("ntdll.dll", "TpReleaseWork")
+    main_thread = emu.call(emu.resolve("kernel32.dll", "GetCurrentThreadId"))
+
+    assert emu.call(allocate, data, callback, data + 8, 0) == 0
+    (work,) = unpack("<Q", emu.read(data, 8))
+    emu.take_events()
+    for batch, expected in ((1, 1), (2, 3)):
+        for _ in range(batch):
+            emu.call(post, work)
+        emu.call(wait, work, 0)
+        count, thread = unpack("<I4xQ", emu.read(data + 8, 16))
+        assert count == expected and thread not in (0, main_thread)
+    emu.call(release, work)
+    events, dropped = emu.take_events()
+    assert dropped == 0
+    observed = {event.name for event in events if event.kind == "syscall" and event.value == 0}
+    assert {"NtReleaseWorkerFactoryWorker", "NtWorkerFactoryWorkerReady", "NtWaitForWorkViaWorkerFactory"} <= observed
 
 
 def test_native_create_event_shares_win32_event_handles() -> None:

@@ -1,8 +1,8 @@
 //! guest 自省、虚拟进程清单、映像路径和 Tool Help 快照。
 
-use winemu_backend_unicorn::Prot;
 use winemu_kernel::{
     PROCESS_ID,
+    memory::{PROCESS_COPY_LIMIT, copy_process_memory},
     processes::{PROCESS_QUERY, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, VirtualProcess},
     snapshot::{ProcessEntry, ProcessEntryArgs, Snapshot, ThreadEntry, ThreadEntryArgs},
 };
@@ -101,22 +101,16 @@ impl GuestRuntime {
         let output = self.win_arg(2)?;
         let size = self.win_arg(3)?;
         let bytes_read = self.win_arg(4)?;
-        if size > 64 * 1024 * 1024 {
+        if size > PROCESS_COPY_LIMIT {
             return Err(Error::Input("单次读取 guest 进程最多 64 MiB"));
         }
         if bytes_read != 0 {
             self.write(bytes_read, &[0; 8])?;
         }
-        if size == 0 {
-            return Ok(1);
-        }
-        if output == 0 || !self.cpu.allows_access(source, size, Prot::READ)? {
+        if !copy_process_memory(&mut self.cpu, source, output, size)? {
             self.set_last_error(ERROR_PARTIAL_COPY)?;
             return Ok(0);
         }
-        let mut bytes = vec![0; usize::try_from(size).expect("读取长度已限制")];
-        self.read(source, &mut bytes)?;
-        self.write(output, &bytes)?;
         if bytes_read != 0 {
             self.write(bytes_read, &size.to_le_bytes())?;
         }
@@ -203,7 +197,7 @@ impl GuestRuntime {
                 self.set_last_error(ERROR_INVALID_HANDLE)?;
                 return Ok(0);
             };
-            format!(r"C:\winemu\{}", module.name)
+            self.guest_module_path(module)
         };
         let output = self.win_arg(2)?;
         let capacity = dword(self.win_arg(3)?) as usize;

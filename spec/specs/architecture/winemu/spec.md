@@ -139,6 +139,12 @@ sequenceDiagram
 
 ## [peb-loader-state] 用户态加载器启动状态
 
-初始化 guest 进程时，runtime 分配并填写 x64 `PEB_LDR_DATA`，随后将结构地址写入 `PEB.Ldr`。结构提供已初始化标志、三个空的循环双向链表头，以及 `ShutdownInProgress = FALSE`。真实 `ntdll` 可通过 `TEB → PEB → Ldr` 查询进程关闭状态。
+初始化 guest 进程时，runtime 分配 x64 `PEB_LDR_DATA` 并写入 `PEB.Ldr`。初始化标志和关闭状态供真实 ntdll 查询。装载 PE 后，模块账本发布具有稳定 guest 地址的 `LDR_DATA_TABLE_ENTRY`，包含基址、入口、映像大小及 UTF-16 模块路径。加载顺序链的首项为进程主映像，内存顺序按基址排列，初始化顺序沿用依赖图。后续装载使用同一组记录。
 
-PE 映像仍由 runtime 的模块索引跟踪。该结构目前提供启动与运行期间的加载器状态，真实映像列表和原生加载器的模块索引未投影到这三个表头。
+从原生和 Win32 入口查询已加载模块及导出时，共用实际 PE 映像表并解析转发依赖。PEB 发布由原版 ntdll 初始化的加载器临界区。
+
+## [dll-session] 单 DLL 会话与默认主映像
+
+`Emulator.start_session()` 在当前 guest 发布会话状态及主映像。已有 EXE 时复用其进程身份。缺少主映像时，WinEmu 在内存中生成 x64 PE 并通过公共加载器发布 `PEB.ImageBaseAddress`。同一会话只有一个主映像。
+
+`Emulator.dlopen(path)` 验证目标是 x64 DLL，准备会话，再使用普通 PE 加载和初始化路径。重复打开同一个 DLL 文件复用映像和初始化状态。可延迟执行初始化或为目标映像指定基址。原版 Turing 和 QM 默认直接使用此入口，用户可以选择另外提供宿主 EXE。

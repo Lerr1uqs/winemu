@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2027-01-01 14:38:28+08:00", "changeId": "native-desktop-session", "source": "sync", "title": "原版 win32u 服务", "content": "按 guest 实际选定的 win32u 资产读取服务号。桌面、GUI 线程、注册消息和 GDI 库存对象使用同一个虚拟会话。原版 User32 查询所返回的句柄和地址具有对应对象，生命周期沿用 guest 句柄和映射规则。默认会话没有 WDDM 驱动，DisplayConfig 查询返回不支持，适配器枚举返回空列表。", "historyId": "0dab6824f1d3482cb1567f11359eef2f"}

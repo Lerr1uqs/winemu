@@ -21,9 +21,9 @@ from winemu.system_libraries import AssetError
 
 # 同时支持仓库脚本入口和 python -m cases.turing_sdk。
 if __package__:
-    from ._turing_environment import NATIVE_HOST_EXE, Import, MissingImport, TuringGuestFactory
+    from ._turing_environment import Import, MissingImport, TuringGuestFactory
 else:
-    from _turing_environment import NATIVE_HOST_EXE, Import, MissingImport, TuringGuestFactory
+    from _turing_environment import Import, MissingImport, TuringGuestFactory
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DLL = ROOT / "assets" / "TestcaseCtfTuringSDK.dll"
@@ -366,7 +366,7 @@ def turing_report_path(options: Mapping[str, object]) -> Path:
 @click.option("--native-heap", is_flag=True, hidden=True, expose_value=False)
 @click.option("--raw-system32", is_flag=True, help="直接装载系统依赖和执行回调，无用例 API 回调")
 @click.option(
-    "--host-exe", type=click.Path(dir_okay=False, path_type=Path), default=NATIVE_HOST_EXE
+    "--host-exe", type=click.Path(dir_okay=False, path_type=Path), help="覆盖内置会话主映像"
 )
 @click.option(
     "--filesystem",
@@ -389,7 +389,7 @@ def main(
     report: Path | None,
     system32: Path | None,
     raw_system32: bool,
-    host_exe: Path,
+    host_exe: Path | None,
     filesystem: Path | None,
     human: bool,
 ) -> None:
@@ -417,7 +417,11 @@ def main(
         raise click.ClickException(str(error)) from error
     if report is None and not human:
         report = turing_report_path({"items": items, "item": item, "raw_system32": raw_system32})
-    context = {"raw_system32": raw_system32, "host_exe": str(host_exe) if raw_system32 else None}
+    context = {
+        "raw_system32": raw_system32,
+        "host_exe": str(host_exe) if raw_system32 and host_exe is not None else None,
+        "embedded_host": raw_system32 and host_exe is None,
+    }
     if items or item is not None:
         try:
             results = audit_items(factory, item=item, show_progress=human)

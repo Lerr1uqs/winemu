@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2027-01-01 14:29:41+08:00", "changeId": "native-wait-and-process-state", "source": "sync", "title": "原生动态 TLS 清理", "content": "`NtSetInformationThread(ThreadZeroTlsCell)` 根据索引清空当前 guest 进程存活线程上的动态 TLS 槽。TEB 分别保存基本槽和扩展槽引用。索引位图继续由原版 ntdll 管理。", "historyId": "15e3dacf12a840759c648a01ffe6c62d"}

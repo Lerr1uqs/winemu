@@ -80,6 +80,8 @@ pub enum Builtin {
     LastError,
     SetLastError,
     ModuleHandle(bool),
+    NativeModuleHandle,
+    NativeProcAddress(bool),
     ModuleHandleEx(bool),
     ModuleFileName(bool),
     PcToFileHeader,

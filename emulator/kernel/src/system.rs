@@ -12,6 +12,12 @@ pub const PERFORMANCE_FREQUENCY: u64 = TICKS_PER_MILLISECOND * 1000;
 pub(crate) const ACTIVE_PROCESSOR_COUNT: u8 = 1;
 pub(crate) const ACTIVE_GROUP_COUNT: u8 = 1;
 pub(crate) const ACTIVE_PROCESSOR_MASK: u64 = 1;
+/// 已配对 System32 资产的 guest 系统版本。
+pub const OS_MAJOR_VERSION: u32 = 10;
+pub const OS_MINOR_VERSION: u32 = 0;
+pub const OS_BUILD_NUMBER: u16 = 26100;
+pub const OS_PLATFORM_ID: u32 = 2; // VER_PLATFORM_WIN32_NT
+pub const OS_PRODUCT_TYPE: u8 = 1; // VER_NT_WORKSTATION
 
 /// 读取固定频率的性能计数，与 guest 毫秒时钟同步推进。
 #[must_use]
@@ -194,7 +200,7 @@ pub(crate) struct ProcessorGroupInformation {
 }
 
 impl ProcessorGroupInformation {
-    pub(crate) const RELATION_GROUP: u32 = 6;
+    pub(crate) const RELATION_GROUP: u32 = 4;
 
     /// 与 SYSTEM_INFO、系统基本信息和共享页使用相同的单 CPU 拓扑。
     pub(crate) fn x64() -> Self {
@@ -210,6 +216,80 @@ impl ProcessorGroupInformation {
             active_processor_count: ACTIVE_PROCESSOR_COUNT,
             group_reserved: [0; 38],
             active_processor_mask: ACTIVE_PROCESSOR_MASK.into(),
+        }
+    }
+}
+
+/// Windows x64 GROUP_AFFINITY。基础 guest 的唯一处理器位于第零组。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct GroupAffinity {
+    mask: U64,
+    group: U16,
+    reserved: [U16; 3],
+}
+
+impl GroupAffinity {
+    /// 供 NUMA 查询共用的单组活动掩码。
+    fn guest() -> Self {
+        Self {
+            mask: ACTIVE_PROCESSOR_MASK.into(),
+            group: U16::ZERO,
+            reserved: [U16::ZERO; 3],
+        }
+    }
+}
+
+/// SystemNumaProcessorMap 返回最高节点号和从节点零开始的组掩码。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+pub(crate) struct NumaProcessorMap {
+    highest_node: U32,
+    reserved: U32,
+    affinity: GroupAffinity,
+}
+
+impl NumaProcessorMap {
+    /// 单节点 guest 的变长输出只包含第零项。
+    pub(crate) fn x64() -> Self {
+        Self {
+            highest_node: U32::ZERO,
+            reserved: U32::ZERO,
+            affinity: GroupAffinity::guest(),
+        }
+    }
+
+    /// 缓冲区只容得下节点号时，内核仅返回最高节点号。
+    pub(crate) fn header(&self) -> &[u8] {
+        self.highest_node.as_bytes()
+    }
+}
+
+/// SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX 的单节点 NUMA 记录。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+pub(crate) struct NumaNodeInformation {
+    relationship: U32,
+    size: U32,
+    node: U32,
+    reserved: [u8; 18],
+    group_count: U16,
+    affinity: GroupAffinity,
+}
+
+impl NumaNodeInformation {
+    pub(crate) const RELATION_NUMA_NODE: u32 = 1;
+    pub(crate) const RELATION_NUMA_NODE_EX: u32 = 6;
+
+    /// 两种请求都返回 RelationNumaNode 记录，扩展查询可携带多个组。
+    pub(crate) fn x64() -> Self {
+        Self {
+            relationship: Self::RELATION_NUMA_NODE.into(),
+            size: (size_of::<Self>() as u32).into(),
+            node: U32::ZERO,
+            reserved: [0; 18],
+            group_count: u16::from(ACTIVE_GROUP_COUNT).into(),
+            affinity: GroupAffinity::guest(),
         }
     }
 }

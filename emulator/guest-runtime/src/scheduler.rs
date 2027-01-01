@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use winemu_backend_unicorn::{CpuState, Machine, Register};
 use winemu_kernel::{
     TEB_ADDRESS, THREAD_ID,
-    syscall::{STATUS_ALERTED, SchedulerServices},
+    syscall::{
+        CompletionObjects, STATUS_ALERTED, SchedulerServices, SyscallTable, WaitGroup, WaitObject,
+        WaitState,
+    },
 };
 
 use crate::{Error, STACK_TOP, abi, windows::objects::Objects};
@@ -24,7 +27,6 @@ enum State {
 }
 
 /// 等待目标与虚拟毫秒截止时间。
-#[derive(Clone, Copy)]
 pub(crate) struct Wait {
     pub(crate) target: Option<WaitTarget>,
     pub(crate) deadline: Option<u64>,
@@ -32,14 +34,17 @@ pub(crate) struct Wait {
 }
 
 /// 一个同步等待的目标，已发出的信号会记在等待者上直到线程恢复。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) enum WaitTarget {
     Thread(u32),
     Object(u64),
+    Timer(u64),
+    IoCompletion(u64, bool),
     Condition(u64),
     Signaled(u64),
     ThreadAlert,
     Alerted,
+    Group(WaitGroup),
 }
 
 /// 计时器、Win32 ABI 和需要在原地址继续的等待使用各自的恢复方式。
@@ -49,6 +54,7 @@ pub(crate) enum WaitResume {
     Win32Return,
     Win32Success,
     Status,
+    IoCompletion,
 }
 
 /// 一个 worker 的初次调度条件。
@@ -76,10 +82,10 @@ pub(crate) struct Scheduler {
 
 impl Scheduler {
     /// 当前线程让出后是否有其他线程可立即执行。
-    pub(crate) fn can_yield(&self) -> bool {
-        self.threads.values().any(|thread| match thread.state {
+    pub(crate) fn can_yield(&self, completions: &CompletionObjects) -> bool {
+        self.threads.values().any(|thread| match &thread.state {
             State::Ready(_) => true,
-            State::Waiting(_, wait) => self.wait_result(wait).is_some(),
+            State::Waiting(_, wait) => self.wait_result(wait, completions).is_some(),
             _ => false,
         })
     }
@@ -243,21 +249,31 @@ impl Scheduler {
     }
 
     /// 保存当前 CPU 上下文并让出当前时间片或进入等待。
-    pub(crate) fn suspend(&mut self, cpu: &mut Machine, wait: Option<Wait>) -> Result<(), Error> {
+    pub(crate) fn suspend(
+        &mut self,
+        cpu: &mut Machine,
+        wait: Option<Wait>,
+        completions: &mut CompletionObjects,
+    ) -> Result<(), Error> {
         let context = cpu.snapshot()?;
         self.threads.get_mut(&self.current).expect("当前线程").state = match wait {
             Some(wait) => State::Waiting(context, wait),
             None => State::Ready(context),
         };
-        self.select(cpu)
+        self.select(cpu, completions)
     }
 
     /// 保留当前 API 入口，等待一次性初始化对象发生状态变更。
-    pub(crate) fn park(&mut self, cpu: &mut Machine, object: u64) -> Result<(), Error> {
+    pub(crate) fn park(
+        &mut self,
+        cpu: &mut Machine,
+        object: u64,
+        completions: &mut CompletionObjects,
+    ) -> Result<(), Error> {
         let context = cpu.snapshot()?;
         self.threads.get_mut(&self.current).expect("当前线程").state =
             State::Parked(context, object);
-        self.select(cpu)
+        self.select(cpu, completions)
     }
 
     /// 让等待该对象的线程重新进入其 API 入口。
@@ -301,7 +317,8 @@ impl Scheduler {
         let mut signaled = None;
         for (&id, thread) in &mut self.threads {
             if let State::Waiting(_, wait) = &mut thread.state {
-                if wait.target == Some(target) && wait.deadline.is_none_or(|time| time > self.clock)
+                if wait.target.as_ref() == Some(&target)
+                    && wait.deadline.is_none_or(|time| time > self.clock)
                 {
                     wait.target = Some(WaitTarget::Signaled(value));
                     signaled.get_or_insert(id);
@@ -315,16 +332,21 @@ impl Scheduler {
     }
 
     /// 标记工作线程退出并唤醒可继续执行的线程。
-    pub(crate) fn finish(&mut self, cpu: &mut Machine, code: u32) -> Result<(), Error> {
+    pub(crate) fn finish(
+        &mut self,
+        cpu: &mut Machine,
+        code: u32,
+        completions: &mut CompletionObjects,
+    ) -> Result<(), Error> {
         self.threads.get_mut(&self.current).expect("当前线程").state = State::Exited(code);
         for mutex in self.objects.abandon(self.current) {
             self.transfer_mutex(mutex, true);
         }
-        self.select(cpu)
+        self.select(cpu, completions)
     }
 
     /// 根据完成目标或虚拟时钟，判断当前等待是否可以结束。
-    fn wait_result(&self, wait: Wait) -> Option<u64> {
+    fn wait_result(&self, wait: &Wait, completions: &CompletionObjects) -> Option<u64> {
         if wait.target == Some(WaitTarget::Alerted) {
             return Some(u64::from(STATUS_ALERTED));
         }
@@ -333,6 +355,9 @@ impl Scheduler {
         }
         if match wait.target {
             Some(WaitTarget::Thread(id)) => self.exit_code(id).is_some(),
+            Some(WaitTarget::IoCompletion(port, through_factory)) => {
+                completions.port_ready(port, through_factory)
+            }
             _ => false,
         } {
             Some(0)
@@ -347,31 +372,155 @@ impl Scheduler {
         }
     }
 
+    /// 只在等待条件满足后改变对象，返回首个已满足或遗弃对象的索引。
+    fn take_group_for(
+        &mut self,
+        group: &WaitGroup,
+        thread: u32,
+        timers: &mut CompletionObjects,
+    ) -> Option<u32> {
+        let ready = |object: &WaitObject| match *object {
+            WaitObject::Synchronization(id) => self.objects.ready(id, thread),
+            WaitObject::Timer(handle) => timers.timer_signal(handle).is_some(),
+            WaitObject::Thread(id) => self.exit_code(id).is_some(),
+            WaitObject::ExitedProcess(_) => true,
+        };
+        let (first, end) = if group.wait_all {
+            if !group.objects.iter().all(ready) {
+                return None;
+            }
+            (0, group.objects.len())
+        } else {
+            let index = group.objects.iter().position(ready)?;
+            (index, index + 1)
+        };
+        let mut abandoned = None;
+        for (index, object) in group.objects.iter().enumerate().take(end).skip(first) {
+            match *object {
+                WaitObject::Synchronization(id) => {
+                    if self.objects.take(id, thread) == Some(0x80) {
+                        abandoned.get_or_insert(index as u32);
+                    }
+                }
+                WaitObject::Timer(handle) => {
+                    timers.take_timer_signal(handle);
+                }
+                WaitObject::Thread(_) | WaitObject::ExitedProcess(_) => {}
+            }
+        }
+        Some(abandoned.map_or(first as u32, |index| 0x80 + index))
+    }
+
+    /// 每次内核转入用户态前立即认领满足的多对象等待，保留实际返回值。
+    pub(crate) fn settle_group_waits(&mut self, completions: &mut CompletionObjects) {
+        let waiting: Vec<_> = self
+            .threads
+            .iter_mut()
+            .filter_map(|(&id, thread)| {
+                let State::Waiting(_, wait) = &mut thread.state else {
+                    return None;
+                };
+                if matches!(wait.target, Some(WaitTarget::Group(_)))
+                    && wait.deadline.is_none_or(|time| time >= self.clock)
+                    && let Some(WaitTarget::Group(group)) = wait.target.take()
+                {
+                    return Some((id, group));
+                }
+                None
+            })
+            .collect();
+        for (id, group) in waiting {
+            let result = self.take_group_for(&group, id, completions);
+            let State::Waiting(_, wait) = &mut self.threads.get_mut(&id).expect("等待线程").state
+            else {
+                unreachable!("等待组状态在同一调度步骤内更新")
+            };
+            wait.target = Some(match result {
+                Some(value) => WaitTarget::Signaled(u64::from(value)),
+                None => WaitTarget::Group(group),
+            });
+        }
+    }
+
     /// 以线程号循环选择下一条可运行线程，必要时将虚拟时间推进到最近计时器。
-    fn select(&mut self, cpu: &mut Machine) -> Result<(), Error> {
+    fn select(
+        &mut self,
+        cpu: &mut Machine,
+        completions: &mut CompletionObjects,
+    ) -> Result<(), Error> {
         use std::ops::Bound::{Excluded, Unbounded};
 
-        let ready = |state: &State, scheduler: &Self| match state {
+        let ready = |state: &State, scheduler: &Self, completions: &CompletionObjects| match state {
             State::Ready(_) => true,
-            State::Waiting(_, wait) => scheduler.wait_result(*wait).is_some(),
+            State::Waiting(_, wait) => scheduler.wait_result(wait, completions).is_some(),
             _ => false,
         };
         let next = loop {
+            // 先投递本时刻的定时器信号，再决定等待或超时线程的执行顺序。
+            completions.expire_timers(self.clock);
+            let mut timers = Vec::new();
+            for thread in self.threads.values() {
+                if let State::Waiting(_, wait) = &thread.state {
+                    match &wait.target {
+                        Some(WaitTarget::Timer(handle)) => timers.push(*handle),
+                        Some(WaitTarget::Group(group)) => {
+                            timers.extend(group.objects.iter().filter_map(
+                                |object| match *object {
+                                    WaitObject::Timer(handle) => Some(handle),
+                                    _ => None,
+                                },
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for handle in &timers {
+                if let Some(manual) = completions.timer_signal(*handle) {
+                    if self
+                        .signal_waiters(WaitTarget::Timer(*handle), manual, 0)
+                        .is_some()
+                        && !manual
+                    {
+                        completions.take_timer_signal(*handle);
+                    }
+                }
+            }
+            self.settle_group_waits(completions);
             if let Some((&id, _)) = self
                 .threads
                 .range((Excluded(self.current), Unbounded))
                 .chain(self.threads.range(..=self.current))
-                .find(|(_, thread)| ready(&thread.state, self))
+                .find(|(_, thread)| ready(&thread.state, self, completions))
             {
                 break id;
             }
             let timer = self
                 .threads
                 .values()
-                .filter_map(|thread| match thread.state {
+                .filter_map(|thread| match &thread.state {
                     State::Waiting(_, wait) => wait.deadline,
                     _ => None,
                 })
+                .chain(
+                    timers
+                        .into_iter()
+                        .filter_map(|handle| completions.timer_deadline(handle)),
+                )
+                .chain(
+                    self.threads
+                        .values()
+                        .filter_map(|thread| match &thread.state {
+                            State::Waiting(
+                                _,
+                                Wait {
+                                    target: Some(WaitTarget::IoCompletion(port, _)),
+                                    ..
+                                },
+                            ) => completions.port_deadline(*port),
+                            _ => None,
+                        }),
+                )
                 .min();
             self.clock = timer.ok_or(Error::Deadlock)?;
         };
@@ -381,7 +530,8 @@ impl Scheduler {
             State::Ready(context) => (context, None),
             State::Waiting(context, wait) => (
                 context,
-                self.wait_result(wait).map(|value| (wait.resume, value)),
+                self.wait_result(&wait, completions)
+                    .map(|value| (wait.resume, value)),
             ),
             _ => unreachable!("只选择就绪或等待已结束的线程"),
         };
@@ -391,6 +541,10 @@ impl Scheduler {
             Some((WaitResume::Win32Return, value)) => abi::return_to_caller(cpu, value)?,
             Some((WaitResume::Win32Success, _)) => abi::return_to_caller(cpu, 1)?,
             Some((WaitResume::Status, value)) => cpu.set_reg(Register::RAX, value)?,
+            Some((WaitResume::IoCompletion, WAIT_TIMEOUT)) => {
+                let address = cpu.reg(Register::RIP)?;
+                SyscallTable::resume(cpu, address, WAIT_TIMEOUT)?;
+            }
             _ => {}
         }
         Ok(())
@@ -398,9 +552,111 @@ impl Scheduler {
 }
 
 impl SchedulerServices for Scheduler {
+    /// 原生与 Win32 的桌面查询共用线程存活状态。
+    fn has_thread(&self, id: u32) -> bool {
+        Self::has_thread(self, id)
+    }
+
+    /// 动态 TLS 与加载器的静态 TLS 使用同一组存活的 TEB。
+    fn active_teb_addresses(&self) -> Vec<u64> {
+        self.active_tebs().into_iter().map(|(_, teb)| teb).collect()
+    }
+
+    /// 使用调度器自己的线程句柄表验证 NT 参数。
+    fn is_thread_handle(&self, handle: u64) -> bool {
+        self.thread_from_handle(handle).is_some()
+    }
+
     /// 将原生事件登记到 Win32 等待和设置操作使用的对象表。
     fn create_event(&mut self, access: u32, manual: bool, signaled: bool) -> u64 {
         self.objects.create_unnamed_event(access, manual, signaled)
+    }
+
+    /// 创建可由当前 guest 等待的共享信号量。
+    fn create_semaphore(&mut self, access: u32, count: u32, maximum: u32) -> u64 {
+        self.objects.create_semaphore(access, count, maximum)
+    }
+
+    /// 查询调度器对象表中实际可用的信号量计数。
+    fn query_semaphore(&self, handle: u64) -> Result<(u32, u32), u32> {
+        self.objects.query_semaphore(handle)
+    }
+
+    /// 每个释放计数至多唤醒一个等待者，其余计数留在对象中。
+    fn release_semaphore(&mut self, handle: u64, count: u32) -> Result<u32, u32> {
+        let (id, previous) = self.objects.release_semaphore(handle, count)?;
+        for _ in 0..count {
+            let Some(thread) = self.signal_waiters(WaitTarget::Object(id), false, 0) else {
+                break;
+            };
+            self.objects.take(id, thread);
+        }
+        Ok(previous)
+    }
+
+    /// 立即取得已就绪的同步对象，或保存可用于调度的对象身份。
+    fn take_wait_object(&mut self, handle: u64) -> Result<WaitState, u32> {
+        let object = self.wait_object(handle)?;
+        let signaled = match object {
+            WaitObject::Synchronization(id) => self.objects.take(id, self.current),
+            WaitObject::Thread(id) => self.exit_code(id).map(|_| 0),
+            _ => unreachable!("定时器和进程句柄由内核分派"),
+        };
+        Ok(match signaled {
+            Some(status) => WaitState::Signaled(status as u32),
+            None => WaitState::Pending(object),
+        })
+    }
+
+    /// 将有效句柄解析为可跨调度步骤保存的对象身份。
+    fn wait_object(&self, handle: u64) -> Result<WaitObject, u32> {
+        if let Some(target) = self.objects.wait_target(handle) {
+            return target
+                .map(WaitObject::Synchronization)
+                .map_err(|_| 0xc000_0022);
+        }
+        self.thread_from_handle(handle)
+            .map(WaitObject::Thread)
+            .ok_or(0xc000_0008)
+    }
+
+    /// 在当前线程上下文中尝试同时完成一组等待对象。
+    fn take_wait_group(
+        &mut self,
+        group: &WaitGroup,
+        timers: &mut CompletionObjects,
+    ) -> Option<u32> {
+        self.take_group_for(group, self.current, timers)
+    }
+
+    /// 完成包复用 Win32 和 NT 共用的事件对象表。
+    fn event_wait_id(&self, handle: u64) -> Result<u64, u32> {
+        self.objects.event_id(handle, 0x0010_0000)
+    }
+
+    /// 活动通知源引用拥有修改权限的事件对象。
+    fn event_modify_id(&self, handle: u64) -> Result<u64, u32> {
+        self.objects.event_id(handle, 2)
+    }
+
+    /// 自动复位事件在完成包取得信号时恢复未触发状态。
+    fn take_event_signal(&mut self, id: u64) -> bool {
+        self.objects.take_event_signal(id)
+    }
+
+    /// NT 和 Win32 复用同一事件状态，并唤醒已有的同步等待者。
+    fn change_signal(&mut self, handle: u64, signal: bool) -> Result<(u64, bool), u32> {
+        let (id, manual, previous) = self.objects.set_event(handle, signal).map_err(|error| {
+            if error == 5 {
+                0xc000_0022_u32
+            } else {
+                0xc000_0008_u32
+            }
+        })?;
+        if signal {
+            self.signal_event(id, manual);
+        }
+        Ok((id, previous))
     }
 
     /// 关闭线程或同步对象的句柄。

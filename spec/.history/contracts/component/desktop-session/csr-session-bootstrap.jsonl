@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2027-01-01 14:38:28+08:00", "changeId": "native-desktop-session", "source": "sync", "title": "CSRSS 会话连接", "content": "桌面会话提供客户端要打开的 Windows 共享段和 CSR 端口。端口连接建立受管理的共享视图，并提供 guest 地址空间内的静态服务数据。基础服务连接提供系统路径等启动数据。用户服务连接回复引用同一会话的共享句柄表和消息过滤表。", "historyId": "0dab6824f1d3482cb1567f11359eef2f"}

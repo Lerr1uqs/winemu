@@ -2,10 +2,17 @@
 
 use winemu_backend_unicorn::Prot;
 use winemu_pe::{PAGE_SIZE, page_align};
+use zerocopy::{
+    Immutable, IntoBytes,
+    byteorder::little_endian::{U32, U64},
+};
 
 use crate::{
     Error,
-    memory::{Memory, Protection, Reservation, SCRATCH_END},
+    memory::{
+        Memory, PROCESS_COPY_LIMIT, Protection, Reservation, SCRATCH_END, copy_process_memory,
+    },
+    processes::{PROCESS_VM_READ, Processes},
 };
 
 use super::{
@@ -24,6 +31,48 @@ const MEM_MAPPED: u32 = 0x4_0000;
 const MEM_IMAGE: u32 = 0x100_0000;
 const MEM_RESERVE_COMMIT: u32 = MEM_RESERVE | MEM_COMMIT;
 const CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
+
+/// 当前映射内的 PE 基址和映像长度。
+pub struct ImageMapping {
+    pub base: u64,
+    pub size: u32,
+}
+
+/// x64 MemoryImageInformation 查询输出。
+#[derive(Immutable, IntoBytes)]
+#[repr(C)]
+struct ImageInformation {
+    base: U64,
+    size: U64,
+    flags: U32,
+    reserved: U32,
+}
+
+/// 读取当前 guest 进程地址，供原版模块和进程信息查询使用。
+pub(super) fn read(call: &mut Call<'_>, processes: &Processes) -> Result<u32, Error> {
+    let Some((access, remote)) = processes.query_view(call.argument(0)?) else {
+        return Ok(INVALID_HANDLE);
+    };
+    if remote.is_some() || access & PROCESS_VM_READ == 0 {
+        return Ok(0xc000_0022);
+    }
+    let source = call.argument(1)?;
+    let destination = call.argument(2)?;
+    let size = call.argument(3)?;
+    let returned = call.argument(4)?;
+    if size > PROCESS_COPY_LIMIT {
+        return Ok(INVALID_PARAMETER);
+    }
+    if returned != 0 && !call.cpu.allows_access(returned, 8, Prot::WRITE)? {
+        return Ok(ACCESS_VIOLATION);
+    }
+    let copied = copy_process_memory(call.cpu, source, destination, size)?;
+    if returned != 0 {
+        let length = if copied { size } else { 0 };
+        call.cpu.write(returned, &length.to_le_bytes())?;
+    }
+    Ok(if copied { 0 } else { 0x8000_000d }) // STATUS_PARTIAL_COPY
+}
 
 /// 当前分发表绑定的 NT 虚拟内存操作。
 #[derive(Clone, Copy)]
@@ -165,14 +214,19 @@ impl Operation {
 pub(super) fn query(
     call: &mut Call<'_>,
     memory: &Memory,
-    image_base: &dyn Fn(u64) -> Option<u64>,
+    image_mapping: &dyn Fn(u64) -> Option<ImageMapping>,
 ) -> Result<u32, Error> {
     const MEMORY_BASIC_INFORMATION: u32 = 0;
+    const MEMORY_IMAGE_INFORMATION: u32 = 6;
     const LENGTH: u64 = 48;
     if call.argument(0)? != CURRENT_PROCESS {
         return Ok(INVALID_HANDLE);
     }
-    if dword(call.argument(2)?) != MEMORY_BASIC_INFORMATION {
+    let class = dword(call.argument(2)?);
+    if class == MEMORY_IMAGE_INFORMATION {
+        return query_image(call, image_mapping);
+    }
+    if class != MEMORY_BASIC_INFORMATION {
         return Ok(INVALID_INFO_CLASS);
     }
     let base = call.argument(1)? & !(PAGE_SIZE - 1);
@@ -189,7 +243,7 @@ pub(super) fn query(
     {
         return Ok(ACCESS_VIOLATION);
     }
-    let region = memory.query(call.cpu, base, image_base(base))?;
+    let region = memory.query(call.cpu, base, image_mapping(base).map(|image| image.base))?;
     let state = match (region.allocation, region.current) {
         (None, _) => MEM_FREE,
         (_, None) => MEM_RESERVE,
@@ -225,6 +279,41 @@ pub(super) fn query(
     call.cpu.write(output, &data)?;
     if returned != 0 {
         call.cpu.write(returned, &LENGTH.to_le_bytes())?;
+    }
+    Ok(0)
+}
+
+/// 返回地址所在映像的完整范围。已提交的私有页没有映像元数据。
+fn query_image(
+    call: &mut Call<'_>,
+    image_mapping: &dyn Fn(u64) -> Option<ImageMapping>,
+) -> Result<u32, Error> {
+    let length = size_of::<ImageInformation>() as u64;
+    if call.argument(4)? < length {
+        return Ok(INFO_LENGTH_MISMATCH);
+    }
+    let address = call.argument(1)?;
+    let output = call.argument(3)?;
+    let returned = call.argument(5)?;
+    if !call.cpu.allows_access(output, length, Prot::WRITE)?
+        || (returned != 0 && !call.cpu.allows_access(returned, 8, Prot::WRITE)?)
+    {
+        return Ok(ACCESS_VIOLATION);
+    }
+    if call.cpu.protection_at(address)?.is_none() {
+        return Ok(0xc000_0141); // STATUS_INVALID_ADDRESS
+    }
+    let image = image_mapping(address).unwrap_or(ImageMapping { base: 0, size: 0 });
+    let info = ImageInformation {
+        base: image.base.into(),
+        size: u64::from(image.size).into(),
+        // 加载器未为映像断言系统签名级别。
+        flags: U32::ZERO,
+        reserved: U32::ZERO,
+    };
+    call.cpu.write(output, info.as_bytes())?;
+    if returned != 0 {
+        call.cpu.write(returned, &length.to_le_bytes())?;
     }
     Ok(0)
 }

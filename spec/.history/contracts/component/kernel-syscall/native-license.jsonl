@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2026-12-31 14:15:14+08:00", "changeId": "native-timer-completion", "source": "sync", "title": "产品策略查询", "content": "`NtQueryLicenseValue` 校验原生查询输入。未配置产品策略的 guest 返回 `STATUS_OBJECT_NAME_NOT_FOUND`，不写入查询输出。", "historyId": "2a948d751aad4fdb86127b39db3561b7"}

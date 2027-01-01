@@ -1,0 +1,21 @@
+id: native-threadpool-work
+title: Native Threadpool Work
+kind: feat
+priority: P2
+createdAt: '2027-01-01T15:01:34+08:00'
+updatedAt: '2027-01-01T15:11:33+08:00'
+affects:
+- type: component
+  id: kernel-syscall
+  change: modify
+baseVersions:
+  component:kernel-syscall:native-completion:
+    e5f4326ec3e8facbac417e1fcecf2184449df41a311c117b6d6aa447a8d433e8
+  component:kernel-syscall:native-worker-factory:
+    e89aa44c7c6f99da65d431f308ba44e5e9abc745af802af6d7328415d37606aa
+sync:
+  appliedAt: '2027-01-01T15:11:33+08:00'
+  deltaHashes:
+    component/kernel-syscall.md:
+      4d5918c1808b6992fa8f53f7eb7eb1bfa21e071c747e0d2bbf5594d15c01d8ed
+  historyId: fe97090ae8da4a83aacf81af161ab417

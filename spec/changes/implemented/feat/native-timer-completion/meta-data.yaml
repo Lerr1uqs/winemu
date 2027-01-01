@@ -1,0 +1,19 @@
+id: native-timer-completion
+title: Native Timer Completion
+kind: feat
+priority: P2
+createdAt: '2026-12-31T14:01:04+08:00'
+updatedAt: '2026-12-31T14:15:14+08:00'
+affects:
+- type: component
+  id: kernel-syscall
+  change: modify
+baseVersions:
+  component:kernel-syscall:native-completion:
+    8a269e0e495ca26ac50aba6f7ba70599a4936ec639ce2c5abd0b91cea41a26db
+sync:
+  appliedAt: '2026-12-31T14:15:14+08:00'
+  deltaHashes:
+    component/kernel-syscall.md:
+      f1507dee66cf55f24f5415046dae6708249711a2ff652b6ba5e9c2f3ce03fab7
+  historyId: 2a948d751aad4fdb86127b39db3561b7

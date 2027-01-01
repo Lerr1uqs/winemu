@@ -1,0 +1,19 @@
+id: native-worker-dispatch
+title: Native Worker Dispatch
+kind: feat
+priority: P2
+createdAt: '2027-01-01T14:30:28+08:00'
+updatedAt: '2027-01-01T14:36:15+08:00'
+affects:
+- type: component
+  id: kernel-syscall
+  change: modify
+baseVersions:
+  component:kernel-syscall:native-worker-factory:
+    78b0b8d3c9e0e7dff8fcdf3a1d0bb9e36f1ccbbb0e28d052c32d300b81960f4c
+sync:
+  appliedAt: '2027-01-01T14:36:15+08:00'
+  deltaHashes:
+    component/kernel-syscall.md:
+      b66bbec821e003d19409de05f6806f907996276c6cda004b0fc1db347a98fc45
+  historyId: 61a5dfb4a36a4463b4b34b39aa04525a

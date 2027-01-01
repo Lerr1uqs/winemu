@@ -1,0 +1,19 @@
+id: real-peb-module-list
+title: Real Peb Module List
+kind: feat
+priority: P2
+createdAt: '2027-01-01T14:23:36+08:00'
+updatedAt: '2027-01-01T14:30:28+08:00'
+affects:
+- type: architecture
+  id: winemu
+  change: modify
+baseVersions:
+  architecture:winemu:peb-loader-state:
+    2f73ce81e18dd6bf6dffe84d20d5f6580a120d8b380c8a8b78c7cf326cb06b83
+sync:
+  appliedAt: '2027-01-01T14:30:28+08:00'
+  deltaHashes:
+    architecture/winemu.md:
+      fcb121d9d3a1a0f0c053321a0ca2403ab296303523bd533b12b2cd156cb45f3b
+  historyId: 4d42efed84254e6a8c46042898d084c5

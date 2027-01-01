@@ -6,7 +6,7 @@ use crate::{Error, PEB_ADDRESS, PROCESS_ID, THREAD_ID};
 
 use super::{
     ACCESS_VIOLATION, CURRENT_PROCESS, Call, INFO_LENGTH_MISMATCH, INVALID_HANDLE,
-    INVALID_INFO_CLASS,
+    INVALID_INFO_CLASS, INVALID_PARAMETER, OBJECT_NAME_NOT_FOUND,
 };
 
 const PROCESS_COOKIE: u64 = 36;
@@ -47,4 +47,17 @@ pub(super) fn query(call: &mut Call<'_>) -> Result<u32, Error> {
         call.cpu.write(returned, &length.to_le_bytes())?;
     }
     Ok(0)
+}
+
+/// 查询当前 guest 的产品策略。基础配置没有加载任何授权描述符。
+pub(super) fn query_license(call: &Call<'_>) -> Result<u32, Error> {
+    match call.unicode_string(call.argument(0)?)? {
+        Err(status) => return Ok(status),
+        Ok(name) if name.is_empty() => return Ok(INVALID_PARAMETER),
+        Ok(_) => {}
+    }
+    if !call.cpu.allows_access(call.argument(4)?, 4, Prot::WRITE)? {
+        return Ok(ACCESS_VIOLATION);
+    }
+    Ok(OBJECT_NAME_NOT_FOUND)
 }

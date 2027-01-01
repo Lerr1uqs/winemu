@@ -1,35 +1,12 @@
 //! 当前 guest 的只读访问令牌，以及 SID 相关的 Win32 投影。
 
 use std::fmt::Write as _;
-use winemu_kernel::processes::{PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION};
-use zerocopy::{
-    Immutable, IntoBytes,
-    byteorder::little_endian::{U32, U64},
-};
+use winemu_kernel::token::{Information, TOKEN_QUERY};
 
 use crate::{
     Error, GuestRuntime, Protection,
     windows::{dword, text_bytes},
 };
-
-const TOKEN_QUERY: u32 = 8;
-const READ_CONTROL: u32 = 0x0002_0000;
-pub(crate) const ACCOUNT_IS_ADMIN: bool = false;
-// 合成 guest 的普通账户 SID，权限与宿主账户无关。
-const ACCOUNT_SID: [u8; 28] = [
-    1, 5, 0, 0, 0, 0, 0, 5, // SID 版本、子授权数量、NT Authority
-    21, 0, 0, 0, 232, 3, 0, 0, 146, 16, 0, 0, 234, 7, 0, 0, 232, 3, 0, 0,
-];
-
-/// x64 `TOKEN_USER`。其 SID 地址指向调用方缓冲区内的账户数据。
-#[derive(Immutable, IntoBytes)]
-#[repr(C)]
-struct TokenUser {
-    address: U64,
-    attributes: U32,
-    padding: U32,
-    sid: [u8; ACCOUNT_SID.len()],
-}
 
 impl GuestRuntime {
     /// 普通桌面 guest 的令牌没有要求自动初始化 Windows Runtime 的包策略。
@@ -56,22 +33,22 @@ impl GuestRuntime {
         let process = self.win_arg(0)?;
         let access = dword(self.win_arg(1)?);
         let output = self.win_arg(2)?;
-        let Some(process_access) = self.processes.current_access(process) else {
+        if self.processes.current_access(process).is_none() {
             self.set_last_error(6)?;
             return Ok(0);
-        };
+        }
         if output == 0 {
             self.set_last_error(87)?;
             return Ok(0);
         }
         self.write(output, &[0; 8])?;
-        if process_access & (PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION) == 0
-            || access & !(TOKEN_QUERY | READ_CONTROL) != 0
-        {
-            self.set_last_error(5)?;
-            return Ok(0);
-        }
-        let handle = self.processes.open_token(access);
+        let handle = match self.processes.open_token(process, access) {
+            Ok(handle) => handle,
+            Err(code) => {
+                self.set_last_error(code)?;
+                return Ok(0);
+            }
+        };
         self.write(output, &handle.to_le_bytes())?;
         Ok(1)
     }
@@ -91,14 +68,11 @@ impl GuestRuntime {
             self.set_last_error(5)?;
             return Ok(0);
         }
-        let required = match info {
-            1 => 44,          // TokenUser
-            8 | 18 | 20 => 4, // TokenType、TokenElevationType、TokenElevation
-            _ => {
-                self.set_last_error(87)?;
-                return Ok(0);
-            }
+        let Some(info) = Information::from_class(info) else {
+            self.set_last_error(87)?;
+            return Ok(0);
         };
+        let required = info.length();
         if length == 0 {
             self.set_last_error(87)?;
             return Ok(0);
@@ -108,21 +82,8 @@ impl GuestRuntime {
             self.set_last_error(122)?;
             return Ok(0);
         }
-        if info == 1 {
-            let address = output.checked_add(16).ok_or(Error::MemoryRequest)?;
-            let user = TokenUser {
-                address: address.into(),
-                attributes: U32::ZERO,
-                padding: U32::ZERO,
-                sid: ACCOUNT_SID,
-            };
-            self.write(output, user.as_bytes())?;
-        } else {
-            self.write(
-                output,
-                &u32::from(info != 20 || ACCOUNT_IS_ADMIN).to_le_bytes(),
-            )?;
-        }
+        info.write(output, |bytes| self.write(output, bytes))
+            .ok_or(Error::MemoryRequest)??;
         Ok(1)
     }
 

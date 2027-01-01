@@ -1,0 +1,16 @@
+id: native-desktop-session
+title: Native Desktop Session
+kind: feat
+priority: P2
+createdAt: '2026-12-31T20:03:21+08:00'
+updatedAt: '2027-01-01T14:38:28+08:00'
+affects:
+- type: component
+  id: desktop-session
+  change: create
+sync:
+  appliedAt: '2027-01-01T14:38:28+08:00'
+  deltaHashes:
+    component/desktop-session.md:
+      21ed2827597654b246e89826c5016611c69c5679a062d2d99db737369ea31a43
+  historyId: 0dab6824f1d3482cb1567f11359eef2f

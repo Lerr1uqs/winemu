@@ -15,6 +15,7 @@ const WAIT_ABANDONED: u64 = 0x80;
 enum Kind {
     Event,
     Mutex,
+    Semaphore,
 }
 
 impl Kind {
@@ -23,6 +24,7 @@ impl Kind {
         match self {
             Self::Event => EVENT_ALL_ACCESS,
             Self::Mutex => 0x001f_0001,
+            Self::Semaphore => 0x001f_0003,
         }
     }
 }
@@ -36,6 +38,10 @@ enum State {
         owner: u32,
         depth: u32,
         abandoned: bool,
+    },
+    Semaphore {
+        count: u32,
+        maximum: u32,
     },
 }
 
@@ -65,6 +71,7 @@ impl Objects {
         match self.objects[&id].state {
             State::Event { .. } => Kind::Event,
             State::Mutex { .. } => Kind::Mutex,
+            State::Semaphore { .. } => Kind::Semaphore,
         }
     }
 
@@ -99,6 +106,52 @@ impl Objects {
         )
     }
 
+    /// 创建由 Win32 和 NT 等待入口共用的计数信号量。
+    pub(crate) fn create_semaphore(&mut self, access: u32, count: u32, maximum: u32) -> u64 {
+        self.create(
+            Object {
+                name: None,
+                state: State::Semaphore { count, maximum },
+            },
+            access,
+        )
+    }
+
+    /// 返回具有查询权的原生信号量计数和上限。
+    pub(crate) fn query_semaphore(&self, handle: u64) -> Result<(u32, u32), u32> {
+        let &(id, access) = self.handles.get(&handle).ok_or(0xc000_0008_u32)?;
+        let State::Semaphore { count, maximum } = self.objects[&id].state else {
+            return Err(0xc000_0024);
+        };
+        if access & 1 == 0 {
+            return Err(0xc000_0022);
+        }
+        Ok((count, maximum))
+    }
+
+    /// 提交释放计数，超出上限时保留原计数与已有等待者。
+    pub(crate) fn release_semaphore(
+        &mut self,
+        handle: u64,
+        increment: u32,
+    ) -> Result<(u64, u32), u32> {
+        let &(id, access) = self.handles.get(&handle).ok_or(0xc000_0008_u32)?;
+        let State::Semaphore { count, maximum } =
+            &mut self.objects.get_mut(&id).expect("有效句柄").state
+        else {
+            return Err(0xc000_0024);
+        };
+        if access & 2 == 0 {
+            return Err(0xc000_0022);
+        }
+        if increment > *maximum - *count {
+            return Err(0xc000_0047);
+        }
+        let previous = *count;
+        *count += increment;
+        Ok((id, previous))
+    }
+
     /// 校验等待所需的访问权并返回对象编号。None 对应其他类型的句柄。
     pub(crate) fn wait_target(&self, handle: u64) -> Option<Result<u64, u32>> {
         let &(id, access) = self.handles.get(&handle)?;
@@ -107,6 +160,43 @@ impl Objects {
         } else {
             Ok(id)
         })
+    }
+
+    /// 检查完成包可等待的事件，返回 NT 状态和其稳定对象编号。
+    pub(crate) fn event_id(&self, handle: u64, required_access: u32) -> Result<u64, u32> {
+        let &(id, access) = self.handles.get(&handle).ok_or(0xc000_0008_u32)?;
+        if self.kind(id) != Kind::Event {
+            return Err(0xc000_0024);
+        }
+        if access & required_access == 0 {
+            return Err(0xc000_0022);
+        }
+        Ok(id)
+    }
+
+    /// 完成包消费一个事件信号，自动复位时留待下一次 SetEvent。
+    pub(crate) fn take_event_signal(&mut self, id: u64) -> bool {
+        let Some(Object {
+            state: State::Event { manual, signaled },
+            ..
+        }) = self.objects.get_mut(&id)
+        else {
+            return false;
+        };
+        let ready = *signaled;
+        *signaled &= *manual;
+        ready
+    }
+
+    /// WaitAll 先检查全部对象，所有对象都可取得时才改变信号或所有者。
+    pub(crate) fn ready(&self, id: u64, thread: u32) -> bool {
+        self.objects
+            .get(&id)
+            .is_some_and(|object| match object.state {
+                State::Event { signaled, .. } => signaled,
+                State::Mutex { owner, .. } => owner == 0 || owner == thread,
+                State::Semaphore { count, .. } => count != 0,
+            })
     }
 
     /// 消费自动复位事件的信号，或在一次等待中取得互斥体及其遗弃状态。
@@ -131,11 +221,16 @@ impl Objects {
                 })
             }
             State::Mutex { .. } => None,
+            State::Semaphore { count, .. } if *count > 0 => {
+                *count -= 1;
+                Some(0)
+            }
+            State::Semaphore { .. } => None,
         }
     }
 
-    /// 修改事件信号，返回对象 ID 和手动复位方式。
-    fn set_event(&mut self, handle: u64, value: bool) -> Result<(u64, bool), u32> {
+    /// 修改事件信号，返回对象 ID、手动复位方式与之前的状态。
+    pub(crate) fn set_event(&mut self, handle: u64, value: bool) -> Result<(u64, bool, bool), u32> {
         let &(id, access) = self.handles.get(&handle).ok_or(6_u32)?;
         let State::Event { manual, signaled } =
             &mut self.objects.get_mut(&id).expect("有效句柄").state
@@ -145,8 +240,8 @@ impl Objects {
         if access & 2 == 0 {
             return Err(5);
         }
-        *signaled = value;
-        Ok((id, *manual))
+        let previous = std::mem::replace(signaled, value);
+        Ok((id, *manual, previous))
     }
 
     /// 释放互斥体的一层所有权，完全释放时返回供调度器交接的对象 ID。
@@ -240,9 +335,10 @@ impl GuestRuntime {
                 self.scheduler
                     .objects
                     .set_event(handle, signal)
-                    .map(|(id, manual)| {
+                    .map(|(id, manual, _)| {
                         if signal {
                             self.scheduler.signal_event(id, manual);
+                            self.completions.signal_event(id, &mut self.scheduler);
                         }
                         1
                     })

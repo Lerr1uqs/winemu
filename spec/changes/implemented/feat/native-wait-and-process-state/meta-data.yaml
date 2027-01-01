@@ -1,0 +1,16 @@
+id: native-wait-and-process-state
+title: Native Wait And Process State
+kind: feat
+priority: P2
+createdAt: '2027-01-01T03:16:00+08:00'
+updatedAt: '2027-01-01T14:29:41+08:00'
+affects:
+- type: component
+  id: kernel-syscall
+  change: modify
+sync:
+  appliedAt: '2027-01-01T14:29:41+08:00'
+  deltaHashes:
+    component/kernel-syscall.md:
+      5fc3ad0bad6ccdaf50f634f2aa3cbf7253c6d61a58a958ea555ba07595a875ed
+  historyId: 15e3dacf12a840759c648a01ffe6c62d

@@ -15,10 +15,10 @@ from winemu._cli import failure_payload, write_json_report
 from winemu.system_libraries import AssetError
 
 if __package__:
-    from ._turing_environment import NATIVE_HOST_EXE, MissingImport, TuringGuestFactory
+    from ._turing_environment import MissingImport, TuringGuestFactory
     from .turing_sdk import pe_imports
 else:
-    from _turing_environment import NATIVE_HOST_EXE, MissingImport, TuringGuestFactory
+    from _turing_environment import MissingImport, TuringGuestFactory
     from turing_sdk import pe_imports
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -126,18 +126,26 @@ class QmCase:
                 load_failures[event.name.removeprefix("loader!")] = event.value
         # 有些 API 调用事件没有立即返回，只按已有的返回事件记录其真实值。
         for event in events:
-            if event.name is None or event.kind not in ("api", "api_returned"):
+            if event.name is None:
                 continue
-            point = QUERY_BY_API.get(event.name.rsplit("!", 1)[-1])
+            # 原版 SetupAPI 的设备枚举经由 ConfigMgr 的内核设备请求完成。
+            native_pnp = event.kind == "provider_status" and event.name == "cmapi!ListDeviceIds"
+            if not native_pnp and event.kind not in ("api", "api_returned"):
+                continue
+            point = (
+                "hardware_devices"
+                if native_pnp
+                else QUERY_BY_API.get(event.name.rsplit("!", 1)[-1])
+            )
             if point is None:
                 continue
             record = queries.setdefault(point, {"exports": [], "apis": {}})
             if export not in record["exports"]:
                 record["exports"].append(export)
             api = record["apis"].setdefault(event.name, {"calls": 0, "returns": {}})
-            if event.kind == "api":
+            if event.kind == "api" or native_pnp:
                 api["calls"] += 1
-            elif event.value is not None:
+            if (event.kind == "api_returned" or native_pnp) and event.value is not None:
                 api["returns"][event.value] = api["returns"].get(event.value, 0) + 1
         return {
             "api_calls": dict(Counter(names)),
@@ -161,9 +169,12 @@ class QmCase:
         baseline: dict[str, object] = {"system32": str(direct.system32), "phase": "load"}
         try:
             if self._factory.raw_system32:
-                self._factory.load_host(direct)
-                baseline["host_exe"] = str(self._factory.host_exe)
-            direct.load(dll, initialize=False)
+                host = self._factory.load_host(direct)
+                baseline["host_image"] = host.name
+                baseline["host_exe"] = str(host.path) if host.path is not None else None
+                direct.dlopen(dll, initialize=False)
+            else:
+                direct.load(dll, initialize=False)
             baseline.update(
                 phase="initialize", mapped_modules=[module.name for module in direct.modules]
             )
@@ -309,7 +320,7 @@ class QmCase:
 @click.option("--native-heap", is_flag=True, hidden=True, expose_value=False)
 @click.option("--raw-system32", is_flag=True, help="直接装载系统依赖和执行导出，无用例 API 回调")
 @click.option(
-    "--host-exe", type=click.Path(dir_okay=False, path_type=Path), default=NATIVE_HOST_EXE
+    "--host-exe", type=click.Path(dir_okay=False, path_type=Path), help="覆盖内置会话主映像"
 )
 @click.option(
     "--filesystem",
@@ -332,7 +343,7 @@ def main(
     dll: Path,
     system32: Path | None,
     raw_system32: bool,
-    host_exe: Path,
+    host_exe: Path | None,
     filesystem: Path | None,
     names: tuple[str, ...],
     settle_ms: int,

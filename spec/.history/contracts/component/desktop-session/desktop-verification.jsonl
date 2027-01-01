@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2027-01-01 14:38:28+08:00", "changeId": "native-desktop-session", "source": "sync", "title": "验收", "content": "使用内置会话主映像加载原版 User32，验证进程附加、共享数据和线程桌面查询。原版 System32 的 Turing item 枚举和 QM 全部导出需返回，报告保留执行信息及业务查询覆盖。", "historyId": "0dab6824f1d3482cb1567f11359eef2f"}

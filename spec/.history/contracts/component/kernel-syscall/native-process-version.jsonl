@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2027-01-01 14:29:41+08:00", "changeId": "native-wait-and-process-state", "source": "sync", "title": "用户态进程版本和处理器状态", "content": "PEB、只读共享用户数据页及 Win32 版本查询使用同一 guest 系统版本。PEB 和共享页描述同一组 guest 逻辑处理器，共享页发布锁代码读取的非零自旋校准值。", "historyId": "15e3dacf12a840759c648a01ffe6c62d"}

@@ -98,6 +98,28 @@ impl ApiRegistry {
             Symbol::Name("RtlPcToFileHeader".into()),
             Route::Builtin(Builtin::PcToFileHeader),
         )?;
+        // 系统 DLL 可直接进入 ntdll 的延迟装载入口，沿用同一份映像表。
+        registry.register(
+            "ntdll.dll",
+            Symbol::Name("LdrResolveDelayLoadedAPI".into()),
+            Route::Builtin(Builtin::ResolveDelayLoadedApi),
+        )?;
+        registry.register(
+            "ntdll.dll",
+            Symbol::Name("LdrGetDllHandle".into()),
+            Route::Builtin(Builtin::NativeModuleHandle),
+        )?;
+        for (name, extended) in [
+            ("LdrGetProcedureAddress", false),
+            ("LdrGetProcedureAddressEx", true),
+            ("LdrGetProcedureAddressForCaller", true),
+        ] {
+            registry.register(
+                "ntdll.dll",
+                Symbol::Name(name.into()),
+                Route::Builtin(Builtin::NativeProcAddress(extended)),
+            )?;
+        }
         // 桌面 guest 的应用策略通过同一实现提供给 appcore 与对应 API-set。
         for library in [
             "kernel.appcore.dll",
@@ -458,7 +480,7 @@ impl GuestRuntime {
             Builtin::KnownFolder | Builtin::LegacyFolder(_) | Builtin::SpecialFolder(_) => {
                 self.shell_folder(api)?
             }
-            Builtin::IsUserAnAdmin => u64::from(crate::token::ACCOUNT_IS_ADMIN),
+            Builtin::IsUserAnAdmin => u64::from(winemu_kernel::token::ACCOUNT_IS_ADMIN),
             Builtin::ShellCombine(wide) => self.shell_combine(wide, false)?,
             Builtin::ShellAppend(wide) => u64::from(self.shell_combine(wide, true)? != 0),
             Builtin::ShellRemoveFileSpec(wide) => self.shell_remove_file_spec(wide)?,
@@ -677,6 +699,8 @@ impl GuestRuntime {
                 base
             }
             Builtin::ResolveDelayLoadedApi => return self.resolve_delay_loaded_api(),
+            Builtin::NativeModuleHandle => self.native_module_handle()?,
+            Builtin::NativeProcAddress(extended) => return self.native_proc_address(extended),
             Builtin::AppPolicyThreadInitialization => self.app_policy_thread_initialization()?,
             Builtin::ProcAddress => return self.proc_address(),
             Builtin::LoadLibraryAnsi | Builtin::LoadLibraryWide => {
@@ -850,17 +874,7 @@ impl GuestRuntime {
         let path = if handle == 0 {
             self.main_image()?
         } else if let Some(module) = self.modules.by_base(handle) {
-            let name = module
-                .path
-                .as_deref()
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str())
-                .unwrap_or(&module.name);
-            if self.apis.native_directory(&module.name).is_some() {
-                format!(r"{}\{name}", self.folder_path(Folder::System, false))
-            } else {
-                format!(r"C:\winemu\{name}")
-            }
+            self.guest_module_path(module)
         } else if let Some(name) = self.apis.by_handle(handle) {
             format!(r"{}\{name}", self.folder_path(Folder::System, false))
         } else {
@@ -877,6 +891,21 @@ impl GuestRuntime {
         }
         self.write(output, &bytes)?;
         Ok(length.min(capacity) as u64)
+    }
+
+    /// 依据 PE 的实际装载来源返回 guest 路径，供 Win32 模块查询共用。
+    pub(crate) fn guest_module_path(&self, module: &crate::Module) -> String {
+        let path = module.path.as_deref();
+        let name = path
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or(&module.name);
+        let directory = self.apis.native_system32.as_deref();
+        if directory.is_some() && path.and_then(Path::parent) == directory {
+            format!(r"{}\{name}", self.folder_path(Folder::System, false))
+        } else {
+            format!(r"C:\winemu\{name}")
+        }
     }
 
     /// 在当前 Windows 调用上下文内装载 DLL 并执行其初始化。
@@ -904,7 +933,10 @@ impl GuestRuntime {
             return Ok(Effect::Return(0));
         };
         let bytes = read_pe(&path)?;
-        let (module, pending) = match self.load_image(&host, Some(path.clone()), &bytes, None) {
+        let loaded = winemu_pe::Image::parse(&bytes)
+            .map_err(Error::from)
+            .and_then(|image| self.load_image(&host, Some(path.clone()), image, None));
+        let (module, pending) = match loaded {
             Ok(loaded) => loaded,
             Err(
                 error
@@ -962,7 +994,12 @@ impl GuestRuntime {
     }
 
     /// 建立 worker 栈、TEB 和初始上下文，保留当前线程的执行现场。
-    fn spawn_worker(&mut self, entry: u64, args: &[u64], start: WorkerStart) -> Result<u32, Error> {
+    pub(super) fn spawn_worker(
+        &mut self,
+        entry: u64,
+        args: &[u64],
+        start: WorkerStart,
+    ) -> Result<u32, Error> {
         let id = self
             .scheduler
             .next_id(|candidate| self.processes.virtual_id(candidate));
@@ -1011,8 +1048,10 @@ impl GuestRuntime {
         let handle = self.win_arg(0)?;
         if matches!(api, Builtin::CloseHandle)
             && (self.files.close(handle)
+                || self.devices.close(handle)
                 || self.processes.close(handle)
                 || self.sections.close(handle)
+                || self.completions.close(handle)
                 || self.scheduler.objects.close(handle))
         {
             return Ok(Effect::Return(1));
@@ -1021,6 +1060,16 @@ impl GuestRuntime {
             return Ok(Effect::Return(0));
         }
         if matches!(api, Builtin::WaitForSingleObject) {
+            if let Some(result) = self.completions.timer_wait_handle(handle) {
+                if let Err(status) = result {
+                    self.set_last_error(if status == 0xc000_0022 { 5 } else { 6 })?;
+                    return Ok(Effect::Return(u64::from(u32::MAX)));
+                }
+                if self.completions.take_timer_signal(handle) {
+                    return Ok(Effect::Return(0));
+                }
+                return self.wait_on(WaitTarget::Timer(handle));
+            }
             if let Some(target) = self.scheduler.objects.wait_target(handle) {
                 let id = match target {
                     Ok(id) => id,
@@ -1146,11 +1195,10 @@ impl GuestRuntime {
                 }
                 Ok(1)
             }
-            Ok(None) if geometry => {
+            Ok(None) => {
                 self.set_last_error(3)?;
                 Ok(0)
             }
-            Ok(None) => Err(Error::Input("未配置该 guest 盘的容量")),
             Err(code) => {
                 self.set_last_error(code)?;
                 Ok(0)
@@ -1760,6 +1808,10 @@ impl GuestRuntime {
 
     /// 回写固定的 Windows x64 guest 版本，支持 OSVERSIONINFO 与扩展结构。
     fn version_info(&mut self, wide: bool) -> Result<u64, Error> {
+        use winemu_kernel::system::{
+            OS_BUILD_NUMBER, OS_MAJOR_VERSION, OS_MINOR_VERSION, OS_PLATFORM_ID, OS_PRODUCT_TYPE,
+        };
+
         let output = self.win_arg(0)?;
         if output == 0 {
             self.set_last_error(87)?;
@@ -1775,13 +1827,16 @@ impl GuestRuntime {
         }
         let mut data = [0; 284];
         // 固定工作站版本与当前原生系统库验收的 Windows 主版本一致。
-        for (slot, value) in data[..20]
-            .chunks_exact_mut(4)
-            .zip([length as u32, 10, 0, 26100, 2])
-        {
+        for (slot, value) in data[..20].chunks_exact_mut(4).zip([
+            length as u32,
+            OS_MAJOR_VERSION,
+            OS_MINOR_VERSION,
+            u32::from(OS_BUILD_NUMBER),
+            OS_PLATFORM_ID,
+        ]) {
             slot.copy_from_slice(&value.to_le_bytes());
         }
-        data[basic + 6] = 1; // VER_NT_WORKSTATION
+        data[basic + 6] = OS_PRODUCT_TYPE;
         self.write(output, &data[..length])?;
         Ok(1)
     }

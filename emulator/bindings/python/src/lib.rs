@@ -248,6 +248,20 @@ impl PyRuntime {
             .map_err(project)
     }
 
+    /// 发布 DLL 会话的主映像，复用已有进程。
+    fn start_session(&mut self) -> PyResult<PyImage> {
+        self.0.start_session().map(PyImage::from).map_err(project)
+    }
+
+    /// 在会话内装载 DLL，交给公共初始化队列执行 TLS 和进程通知。
+    #[pyo3(signature = (path, base=None))]
+    fn dlopen(&mut self, path: PathBuf, base: Option<u64>) -> PyResult<PyImage> {
+        self.0
+            .dlopen(&path, base)
+            .map(PyImage::from)
+            .map_err(project)
+    }
+
     /// 枚举真实 PE 模块。
     fn modules(&self) -> Vec<PyImage> {
         self.0.modules().into_iter().map(PyImage::from).collect()
@@ -368,7 +382,7 @@ impl PyRuntime {
                         "syscall",
                         Some(address),
                         Some(service.to_owned()),
-                        Some(u64::from(status)),
+                        Some(status),
                     ),
                     GuestEvent::Breakpoint(address) => ("breakpoint", Some(address), None, None),
                     GuestEvent::Interceptor { address, entering } => (

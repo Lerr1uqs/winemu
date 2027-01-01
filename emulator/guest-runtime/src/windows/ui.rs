@@ -11,8 +11,7 @@ use zerocopy::{
 pub const KEYBOARD_LAYOUT: u64 = 0x0409_0409;
 const ADAPTER: &str = r"\\.\DISPLAY1";
 
-/// 当前 guest 唯一桌面的借用句柄。
-pub const THREAD_DESKTOP: u64 = 0x6000_0000;
+pub use winemu_kernel::syscall::THREAD_DESKTOP;
 // GENERIC_READ、MAXIMUM_ALLOWED、READ_CONTROL、DESKTOP_ENUMERATE 和 DESKTOP_READOBJECTS。
 const DESKTOP_READ_ACCESS: u32 = 0x8202_0041;
 

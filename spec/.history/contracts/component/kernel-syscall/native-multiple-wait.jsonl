@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2027-01-01 14:29:41+08:00", "changeId": "native-wait-and-process-state", "source": "sync", "title": "原生多对象等待", "content": "非 alertable 的 `NtWaitForMultipleObjects` 支持 1 至 64 个已验证的等待对象，沿用单对象等待的 guest 时钟和对象存储。WaitAny 返回首个可用对象的输入索引。WaitAll 等到所有对象可用后才消费状态。原生调用保留实际等待结果供执行报告使用。", "historyId": "15e3dacf12a840759c648a01ffe6c62d"}

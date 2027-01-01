@@ -5,6 +5,7 @@ mod command;
 mod debug;
 mod init_once;
 mod loader;
+mod loader_state;
 mod native_heap;
 mod process_info;
 mod scheduler;
@@ -25,7 +26,10 @@ use winemu_kernel::{
     memory::Memory,
     registry,
     shared_data::SharedUserData,
-    syscall::{Action, CompletionObjects, Dispatch, Environment, SyscallTable},
+    syscall::{
+        Action, CompletionObjects, Devices, Dispatch, Environment, SyscallTable, TraceControl,
+        WaitObject, WorkerLaunch,
+    },
 };
 use winemu_pe::{Image, PAGE_SIZE};
 
@@ -39,7 +43,7 @@ pub use winemu_kernel::processes::VirtualProcess;
 pub use winemu_kernel::registry::Value as RegistryValue;
 pub use winemu_pe::Symbol;
 
-use scheduler::{QUANTUM, Scheduler};
+use scheduler::{QUANTUM, Scheduler, WorkerStart};
 use windows::{ApiRegistry, Effect, Route};
 
 pub const DEFAULT_BUDGET: u64 = 10_000_000;
@@ -117,7 +121,7 @@ pub enum Error {
         number: u32,
         system32: PathBuf,
     },
-    #[error("原生堆引导 {routine} 返回失败状态 {status:#x}")]
+    #[error("原生进程引导 {routine} 返回失败状态 {status:#x}")]
     NativeHeapInit { routine: &'static str, status: u64 },
     #[error("未建模 guest 中断 {vector:#x}，RIP={pc:#x}")]
     Interrupt { vector: u32, pc: u64 },
@@ -176,7 +180,7 @@ pub enum GuestEvent {
     Syscall {
         address: u64,
         service: &'static str,
-        status: u32,
+        status: u64,
     },
     Breakpoint(u64),
     Interceptor {
@@ -262,6 +266,9 @@ pub struct GuestRuntime {
     scheduler: Scheduler,
     dirs: Vec<PathBuf>,
     pending_attach: Vec<Module>,
+    loader_data: u64,
+    loader_entries: BTreeMap<u64, u64>,
+    loader_initialization_order: Vec<u64>,
     attaching: BTreeMap<u32, Vec<AttachBatch>>,
     initialized: Vec<Module>,
     thread_start: BTreeSet<u32>,
@@ -276,15 +283,23 @@ pub struct GuestRuntime {
     registry: registry::Registry,
     apartments: windows::com::Apartments,
     files: winemu_kernel::files::Files,
-    sections: windows::sections::Sections,
+    devices: Devices,
+    sections: winemu_kernel::sections::Sections,
+    csr: winemu_kernel::syscall::CsrSession,
+    win32k: winemu_kernel::syscall::Win32k,
+    atoms: winemu_kernel::syscall::Atoms,
     processes: winemu_kernel::processes::Processes,
     completions: CompletionObjects,
+    trace_control: TraceControl,
+    nls: winemu_kernel::syscall::NlsFiles,
+    directories: winemu_kernel::syscall::ObjectDirectories,
+    wnf: winemu_kernel::syscall::WnfNotifications,
     desktop: windows::ui::DesktopSession,
     local_allocations: BTreeSet<u64>,
     once_owners: BTreeMap<u64, u32>,
     condition_waits: BTreeMap<u32, windows::sync::ConditionResume>,
     timers: windows::timers::Timers,
-    pending_alert_waits: BTreeMap<u32, u64>,
+    pending_syscall_waits: BTreeMap<u32, (u64, &'static str)>,
     pending_command: Option<command::PendingCommand>,
     environment: BTreeMap<String, String>,
     environment_blocks: BTreeMap<u64, bool>,
@@ -316,6 +331,9 @@ impl GuestRuntime {
             scheduler: Scheduler::new(),
             dirs: Vec::new(),
             pending_attach: Vec::new(),
+            loader_data: 0,
+            loader_entries: BTreeMap::new(),
+            loader_initialization_order: Vec::new(),
             attaching: BTreeMap::new(),
             initialized: Vec::new(),
             thread_start: BTreeSet::new(),
@@ -330,15 +348,23 @@ impl GuestRuntime {
             registry: registry::Registry::default(),
             apartments: windows::com::Apartments::default(),
             files: winemu_kernel::files::Files::default(),
-            sections: windows::sections::Sections::default(),
+            devices: Devices::default(),
+            sections: winemu_kernel::sections::Sections::default(),
+            csr: winemu_kernel::syscall::CsrSession::default(),
+            win32k: winemu_kernel::syscall::Win32k::default(),
+            atoms: winemu_kernel::syscall::Atoms::default(),
             processes: winemu_kernel::processes::Processes::default(),
             completions: CompletionObjects::default(),
+            trace_control: TraceControl::default(),
+            nls: winemu_kernel::syscall::NlsFiles::default(),
+            directories: winemu_kernel::syscall::ObjectDirectories::default(),
+            wnf: winemu_kernel::syscall::WnfNotifications::default(),
             desktop: windows::ui::DesktopSession::default(),
             local_allocations: BTreeSet::new(),
             once_owners: BTreeMap::new(),
             condition_waits: BTreeMap::new(),
             timers: windows::timers::Timers::default(),
-            pending_alert_waits: BTreeMap::new(),
+            pending_syscall_waits: BTreeMap::new(),
             pending_command: None,
             environment: BTreeMap::new(),
             environment_blocks: BTreeMap::new(),
@@ -348,6 +374,7 @@ impl GuestRuntime {
         Process::install(&mut runtime)?;
         let loader_data = runtime.allocate(PAGE_SIZE, Protection::ReadWrite)?;
         Process::install_loader_data(&mut runtime, loader_data)?;
+        runtime.loader_data = loader_data;
         // CRT 工作者会直接读取 PEB.ProcessParameters，所有堆模式共享同一个进程参数块。
         let parameters = runtime.allocate(PAGE_SIZE, Protection::ReadWrite)?;
         Process::install_parameters(&mut runtime, parameters)?;
@@ -399,6 +426,43 @@ impl GuestRuntime {
 
     /// 装载 PE 文件，允许调用方指定根映像的实际基址。
     pub fn load_at(&mut self, path: &Path, base: Option<u64>) -> Result<Module, Error> {
+        self.load_file(path, base, false)
+    }
+
+    /// 在当前会话中装载 DLL。已有主映像可继续承载后续装载。
+    pub fn dlopen(&mut self, path: &Path, base: Option<u64>) -> Result<Module, Error> {
+        self.load_file(path, base, true)
+    }
+
+    /// 一个会话只发布一个主映像，调用方也可预先装载自己的 EXE。
+    pub fn start_session(&mut self) -> Result<Module, Error> {
+        self.require_idle()?;
+        let windows = self
+            .environment
+            .get("SYSTEMROOT")
+            .map_or(r"C:\Windows", String::as_str);
+        self.csr
+            .start(&mut self.cpu, &mut self.memory, &mut self.sections, windows)?;
+        self.directories.publish(r"\Windows");
+        self.directories.publish(r"\BaseNamedObjects");
+        if let Err(error) = self.initialize_session_nls() {
+            self.phase = Phase::Exited;
+            return Err(error);
+        }
+        if let Some(base) = self.modules.main {
+            return Ok(self.modules.by_base(base).expect("主映像已登记").clone());
+        }
+        let bytes = winemu_pe::session_host_image()?;
+        self.load("winemu-host.exe", &bytes)
+    }
+
+    /// 两种装载入口共用同一个解析和链接流程。
+    fn load_file(
+        &mut self,
+        path: &Path,
+        base: Option<u64>,
+        dll_only: bool,
+    ) -> Result<Module, Error> {
         self.require_idle()?;
         let path = path.canonicalize().map_err(|source| Error::File {
             path: path.into(),
@@ -410,7 +474,26 @@ impl GuestRuntime {
             .ok_or(Error::Input("PE 文件名不是有效 Unicode"))?
             .to_owned();
         let bytes = loader::read_pe(&path)?;
-        let (module, pending) = self.load_image(&name, Some(path), &bytes, base)?;
+        let image = Image::parse(&bytes)?;
+        if dll_only {
+            if !image.is_dll {
+                return Err(Error::Input("dlopen 的 path 必须指向 Windows x64 DLL"));
+            }
+            self.start_session()?;
+            // 重复打开同一个文件复用原映像和已经排队的初始化。
+            if let Some(module) = self
+                .modules
+                .handle(&loader::module_name(&name))
+                .and_then(|base| self.modules.by_base(base))
+                .filter(|module| module.path.as_deref() == Some(path.as_path()))
+            {
+                if base.is_some_and(|base| base != module.base) {
+                    return Err(Error::Input("dlopen 的 base 与已装载的 DLL 基址不同"));
+                }
+                return Ok(module.clone());
+            }
+        }
+        let (module, pending) = self.load_image(&name, Some(path), image, base)?;
         self.pending_attach.extend(pending);
         Ok(module)
     }
@@ -418,7 +501,7 @@ impl GuestRuntime {
     /// 从内存装载一个给定身份的 PE，依赖仍从显式目录查找。
     pub fn load(&mut self, name: &str, bytes: &[u8]) -> Result<Module, Error> {
         self.require_idle()?;
-        let (module, pending) = self.load_image(name, None, bytes, None)?;
+        let (module, pending) = self.load_image(name, None, Image::parse(bytes)?, None)?;
         self.pending_attach.extend(pending);
         Ok(module)
     }
@@ -428,7 +511,7 @@ impl GuestRuntime {
         &mut self,
         name: &str,
         path: Option<PathBuf>,
-        bytes: &[u8],
+        image: Image,
         base: Option<u64>,
     ) -> Result<(Module, Vec<Module>), Error> {
         let mut dirs = self.dirs.clone();
@@ -442,7 +525,7 @@ impl GuestRuntime {
             loader::LoadImage {
                 name,
                 path,
-                image: Image::parse(bytes)?,
+                image,
                 base,
             },
         )?;
@@ -466,6 +549,15 @@ impl GuestRuntime {
 
     /// 为后续 DLL 初始化和 EXE TLS 回调安装每个线程需要的 TLS。
     fn prepare_notifications(&mut self, pending: &mut Vec<Module>) -> Result<(), Error> {
+        self.publish_loader_images(pending)?;
+        if pending.iter().any(|module| module.name == "win32u.dll")
+            && let Some(table) = self.syscalls.as_mut()
+        {
+            table.bind_win32k(&self.cpu, |name| {
+                self.modules
+                    .resolve(&self.apis, "win32u.dll", &Symbol::Name(name.into()))
+            })?;
+        }
         // 原生堆使用的底层系统库由独立引导流程初始化。
         pending.retain(|dll| self.apis.native_directory(&dll.name).is_none());
         for mapped in pending {
@@ -783,6 +875,7 @@ impl GuestRuntime {
         let (Some(table), Some(system32)) = (&self.syscalls, &self.apis.native_system32) else {
             return Err(Error::Syscall(address));
         };
+        let has_ready_thread = self.scheduler.can_yield(&self.completions);
         match table.dispatch(
             address,
             &mut self.cpu,
@@ -790,29 +883,79 @@ impl GuestRuntime {
                 memory: &mut self.memory,
                 registry: &mut self.registry,
                 files: &mut self.files,
+                nls: &self.nls,
+                sections: &mut self.sections,
+                directories: &mut self.directories,
+                csr: &mut self.csr,
+                win32k: &mut self.win32k,
+                atoms: &mut self.atoms,
+                devices: &mut self.devices,
                 processes: &mut self.processes,
                 completions: &mut self.completions,
+                trace_control: &mut self.trace_control,
+                wnf: &mut self.wnf,
                 contains_image: &|start, end| self.modules.contains_range(start, end),
-                image_base: &|address| self.modules.image_base(address),
+                image_mapping: &|address| self.modules.image_mapping(address),
                 clock_ms: self.scheduler.clock,
-                has_ready_thread: self.scheduler.can_yield(),
+                thread: self.scheduler.current,
+                teb: self.scheduler.layout().0,
+                has_ready_thread,
                 scheduler: &mut self.scheduler,
             },
         )? {
             Dispatch::Completed {
                 service,
-                status,
+                mut status,
                 action,
             } => {
-                if let Action::WaitForThreadAlert(deadline) = action {
-                    // 等待完成以后才能记录 syscall 的真实返回码。
-                    self.pending_alert_waits
-                        .insert(self.scheduler.current, address);
-                    return self.suspend(Some(scheduler::Wait {
+                let action = match action {
+                    Action::WaitForObjects { group, deadline } => {
+                        self.pending_syscall_waits
+                            .insert(self.scheduler.current, (address, service));
+                        return self.suspend(Some(scheduler::Wait {
+                            target: Some(scheduler::WaitTarget::Group(group)),
+                            deadline,
+                            resume: scheduler::WaitResume::Status,
+                        }));
+                    }
+                    action => action,
+                };
+                let wait = match action {
+                    Action::WaitForThreadAlert(deadline) => Some(scheduler::Wait {
                         target: Some(scheduler::WaitTarget::ThreadAlert),
                         deadline,
                         resume: scheduler::WaitResume::Status,
-                    }));
+                    }),
+                    Action::WaitForIo {
+                        port,
+                        deadline,
+                        through_factory,
+                    } => Some(scheduler::Wait {
+                        target: Some(scheduler::WaitTarget::IoCompletion(port, through_factory)),
+                        deadline,
+                        resume: scheduler::WaitResume::IoCompletion,
+                    }),
+                    Action::WaitForObject { object, deadline } => Some(scheduler::Wait {
+                        target: Some(match object {
+                            WaitObject::Synchronization(id) => scheduler::WaitTarget::Object(id),
+                            WaitObject::Timer(handle) => scheduler::WaitTarget::Timer(handle),
+                            WaitObject::Thread(id) => scheduler::WaitTarget::Thread(id),
+                            WaitObject::ExitedProcess(_) => unreachable!("退出的进程已满足等待"),
+                        }),
+                        deadline,
+                        resume: scheduler::WaitResume::Status,
+                    }),
+                    _ => None,
+                };
+                if let Some(wait) = wait {
+                    // 等待完成以后才能记录 syscall 的真实返回码。
+                    self.pending_syscall_waits
+                        .insert(self.scheduler.current, (address, service));
+                    return self.suspend(Some(wait));
+                }
+                if let Action::LaunchWorkers(launch) = action {
+                    status = u64::from(self.launch_factory_workers(launch)?);
+                    self.cpu.set_reg(Register::RAX, status)?;
                 }
                 log::debug!(target: "winemu.native.syscall", "{service} returned {status:#010x}");
                 self.record(GuestEvent::Syscall {
@@ -821,14 +964,23 @@ impl GuestRuntime {
                     status,
                 });
                 match action {
-                    Action::Continue => {}
+                    Action::Continue | Action::LaunchWorkers(_) => {}
+                    Action::ProviderResult(name) => self.record(GuestEvent::ProviderStatus {
+                        name: name.into(),
+                        value: status,
+                    }),
                     Action::Yield => self.suspend(None)?,
                     Action::WaitUntil(deadline) => self.suspend(Some(scheduler::Wait {
                         target: None,
                         deadline: Some(deadline),
                         resume: scheduler::WaitResume::Continue,
                     }))?,
-                    Action::WaitForThreadAlert(_) => unreachable!("信号等待单独记录返回值"),
+                    Action::WaitForThreadAlert(_)
+                    | Action::WaitForIo { .. }
+                    | Action::WaitForObject { .. }
+                    | Action::WaitForObjects { .. } => {
+                        unreachable!("等待单独记录返回值")
+                    }
                 }
             }
             Dispatch::Unsupported { number } => {
@@ -842,9 +994,47 @@ impl GuestRuntime {
         Ok(())
     }
 
+    /// 建立工厂所需的 guest 线程，启动参数和生命周期与 Win32 工作线程共用。
+    fn launch_factory_workers(&mut self, launch: WorkerLaunch) -> Result<u32, Error> {
+        let mut status = 0;
+        if launch.stack_reserve > STACK_SIZE || launch.stack_commit > STACK_SIZE {
+            status = 0xc000_00bb; // STATUS_NOT_SUPPORTED
+        } else {
+            for _ in 0..launch.count {
+                let thread = match self.spawn_worker(
+                    launch.entry,
+                    &[launch.parameter],
+                    WorkerStart::Ready,
+                ) {
+                    Ok(id) => id,
+                    Err(Error::AddressSpace) => {
+                        status = 0xc000_009a; // STATUS_INSUFFICIENT_RESOURCES
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
+                // 工厂创建线程时不会向调用者发布单独的线程句柄。
+                self.scheduler.close(thread);
+                self.completions
+                    .factory_worker_started(launch.factory, thread);
+            }
+        }
+        self.completions
+            .factory_launch_result(launch.factory, launch.minimum, status);
+        Ok(status)
+    }
+
     /// 派发机器停点，共享一次根调用的指令预算。
     fn drive(&mut self) -> Result<Event, Error> {
         loop {
+            winemu_kernel::syscall::complete_registry_notifications(
+                &mut self.cpu,
+                &mut self.registry,
+                &mut self.completions,
+                &mut self.scheduler,
+            )?;
+            self.completions.expire_timers(self.scheduler.clock);
+            self.scheduler.settle_group_waits(&mut self.completions);
             self.shared_data
                 .publish_clock(&mut self.cpu, self.scheduler.clock)?;
             let thread = self.scheduler.current;
@@ -1185,7 +1375,8 @@ impl GuestRuntime {
     /// 进入等待或让出 CPU，并记录实际切换。
     fn suspend(&mut self, wait: Option<scheduler::Wait>) -> Result<(), Error> {
         let from = self.scheduler.current;
-        self.scheduler.suspend(&mut self.cpu, wait)?;
+        self.scheduler
+            .suspend(&mut self.cpu, wait, &mut self.completions)?;
         self.record_switch(from)
     }
 
@@ -1193,9 +1384,11 @@ impl GuestRuntime {
     fn finish_thread(&mut self, code: u32) -> Result<(), Error> {
         let from = self.scheduler.current;
         self.handle_timer_return(from)?;
+        self.completions.factory_worker_exited(from);
         self.record(GuestEvent::ThreadExited { id: from, code });
         let (teb, stack_top) = self.scheduler.layout();
-        self.scheduler.finish(&mut self.cpu, code)?;
+        self.scheduler
+            .finish(&mut self.cpu, code, &mut self.completions)?;
         self.apartments.thread_exited(from);
         self.release_thread_tls(from)?;
         self.cpu.unmap(teb, TEB_SIZE)?;
@@ -1209,9 +1402,10 @@ impl GuestRuntime {
         if from != to {
             self.record(GuestEvent::ThreadSwitched { from, to });
         }
-        if let Some(address) = self.pending_alert_waits.remove(&to) {
-            let status = windows::dword(self.cpu.reg(Register::RAX)?);
-            let service = "NtWaitForAlertByThreadId";
+        if let Some((address, service)) = self.pending_syscall_waits.remove(&to)
+            && self.cpu.reg(Register::RIP)? != address
+        {
+            let status = self.cpu.reg(Register::RAX)?;
             log::debug!(target: "winemu.native.syscall", "{service} returned {status:#010x}");
             self.record(GuestEvent::Syscall {
                 address,

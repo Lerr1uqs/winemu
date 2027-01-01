@@ -15,6 +15,7 @@
 
 ## Component
 
+- [`desktop-session`](specs/component/desktop-session/spec.md)
 - [`filesystem`](specs/component/filesystem/spec.md)
 - [`kernel-syscall`](specs/component/kernel-syscall/spec.md) — Windows x64 guest syscall 的 ABI、分派与内核服务边界
 

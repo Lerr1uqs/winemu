@@ -7,7 +7,7 @@ use zerocopy::{
 };
 
 use super::{
-    ACCESS_VIOLATION, Call, INFO_LENGTH_MISMATCH, INVALID_HANDLE, INVALID_INFO_CLASS,
+    ACCESS_VIOLATION, Call, Devices, INFO_LENGTH_MISMATCH, INVALID_HANDLE, INVALID_INFO_CLASS,
     INVALID_PARAMETER, IoStatusBlock, OBJECT_NAME_NOT_FOUND, OBJECT_PATH_NOT_FOUND, dword,
 };
 use crate::{
@@ -92,7 +92,12 @@ struct FileFsDeviceInformation {
 }
 
 /// 接受打开已有文件的请求，并发布实际 guest 句柄及 I/O 状态。
-pub(super) fn open(call: &mut Call<'_>, files: &mut Files, create: bool) -> Result<u32, Error> {
+pub(super) fn open(
+    call: &mut Call<'_>,
+    files: &mut Files,
+    devices: &mut Devices,
+    create: bool,
+) -> Result<u32, Error> {
     let output = call.argument(0)?;
     let access = dword(call.argument(1)?);
     let iosb = call.argument(3)?;
@@ -101,14 +106,26 @@ pub(super) fn open(call: &mut Call<'_>, files: &mut Files, create: bool) -> Resu
     {
         return Ok(ACCESS_VIOLATION);
     }
-    if (create && dword(call.argument(7)?) != FILE_OPEN) || access & WRITE_ACCESS != 0 {
+    if create && dword(call.argument(7)?) != FILE_OPEN {
         return Ok(ACCESS_DENIED);
     }
-    let path = match dos_path(call, call.argument(2)?)? {
-        Ok(path) => path,
+    let (root, path) = match call.object_name(call.argument(2)?)? {
+        Ok(name) => name,
         Err(status) => return Ok(status),
     };
-    let Some(handle) = files.open(&path) else {
+    if root == 0
+        && let Some(handle) = devices.open(&path)
+    {
+        call.cpu.write(output, &handle.to_le_bytes())?;
+        return io_status(call, iosb, 0, u64::from(FILE_OPEN));
+    }
+    if access & WRITE_ACCESS != 0 {
+        return Ok(ACCESS_DENIED);
+    }
+    let Some(path) = windows_dos_path(root, &path) else {
+        return Ok(OBJECT_PATH_NOT_FOUND);
+    };
+    let Some(handle) = files.open(path) else {
         return Ok(OBJECT_NAME_NOT_FOUND);
     };
     call.cpu.write(output, &handle.to_le_bytes())?;
@@ -172,12 +189,16 @@ fn dos_path(call: &Call<'_>, attributes: u64) -> Result<Result<String, u32>, Err
         Ok(name) => name,
         Err(status) => return Ok(Err(status)),
     };
-    Ok(path
-        .strip_prefix(r"\??\")
-        .or_else(|| path.strip_prefix(r"\DosDevices\"))
-        .filter(|path| root == 0 && path.as_bytes().get(1) == Some(&b':'))
+    Ok(windows_dos_path(root, &path)
         .map(str::to_owned)
         .ok_or(OBJECT_PATH_NOT_FOUND))
+}
+
+/// 剥离 NT 的 DOS 设备前缀，保持普通文件与设备对象分离。
+fn windows_dos_path(root: u64, path: &str) -> Option<&str> {
+    path.strip_prefix(r"\??\")
+        .or_else(|| path.strip_prefix(r"\DosDevices\"))
+        .filter(|path| root == 0 && path.as_bytes().get(1) == Some(&b':'))
 }
 /// 将同步读取结果写到 guest 缓冲区与 IO_STATUS_BLOCK。
 pub(super) fn read(call: &mut Call<'_>, files: &mut Files) -> Result<u32, Error> {

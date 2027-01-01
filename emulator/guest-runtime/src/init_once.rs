@@ -68,7 +68,8 @@ impl GuestRuntime {
                 if self.once_owners.get(&address) == Some(&from) {
                     return Err(Error::Deadlock);
                 }
-                self.scheduler.park(&mut self.cpu, address)?;
+                self.scheduler
+                    .park(&mut self.cpu, address, &mut self.completions)?;
                 self.record_switch(from)?;
                 return Ok(Effect::Continue);
             }

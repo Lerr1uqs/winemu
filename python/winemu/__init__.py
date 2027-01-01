@@ -296,6 +296,24 @@ class Emulator:
             self.initialize(budget=budget)
         return module
 
+    def start_session(self) -> Module:
+        """为 DLL 会话准备内置主映像，返回当前进程使用的主模块。"""
+        return self._native.start_session()
+
+    def dlopen(
+        self,
+        path: PathArg,
+        *,
+        initialize: bool = True,
+        budget: int = DEFAULT_BUDGET,
+        base: int | None = None,
+    ) -> Module:
+        """在当前会话装载 DLL，并在需要时自动建立内置主映像。"""
+        module = self._native.dlopen(Path(path), base)
+        if initialize:
+            self.initialize(budget=budget)
+        return module
+
     def initialize(self, *, budget: int = DEFAULT_BUDGET) -> None:
         """执行当前待处理的 DLL_PROCESS_ATTACH。"""
         if self._native.start_initializers(budget):

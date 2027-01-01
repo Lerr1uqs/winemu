@@ -1,5 +1,7 @@
 //! 解析并校验 Windows x64 PE 的装载信息。
 
+mod session_host;
+
 use std::{collections::BTreeMap, ffi::CStr, fmt};
 
 use object::{
@@ -7,6 +9,8 @@ use object::{
     read::pe::{ExportTarget, ImageOptionalHeader, Import as PeImport, PeFile64, ResourceNameOrId},
 };
 use thiserror::Error;
+
+pub use session_host::session_host_image;
 
 /// Windows x64 的 guest 页大小。
 pub const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;

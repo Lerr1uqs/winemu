@@ -10,3 +10,4 @@ workspace = true
 [dependencies]
 unicorn-engine.workspace = true
 thiserror.workspace = true
+zerocopy.workspace = true

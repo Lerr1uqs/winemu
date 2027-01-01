@@ -1,0 +1,16 @@
+id: native-semaphore-key-wait
+title: Native Semaphore Key Wait
+kind: feat
+priority: P2
+createdAt: '2026-12-31T19:27:24+08:00'
+updatedAt: '2026-12-31T20:05:32+08:00'
+affects:
+- type: component
+  id: kernel-syscall
+  change: modify
+sync:
+  appliedAt: '2026-12-31T20:05:32+08:00'
+  deltaHashes:
+    component/kernel-syscall.md:
+      3c2c47da0894f8cdffcf10d4398c6c95a81415801de4094bb7908a344e87eee5
+  historyId: 8613c540d0a542739cda756ad9228005

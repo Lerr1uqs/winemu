@@ -112,7 +112,8 @@ impl GuestRuntime {
     /// 保留当前 API 入口，等待临界区释放后重试。
     fn park_on_critical(&mut self, address: u64) -> Result<Effect, Error> {
         let from = self.scheduler.current;
-        self.scheduler.park(&mut self.cpu, address)?;
+        self.scheduler
+            .park(&mut self.cpu, address, &mut self.completions)?;
         self.record_switch(from)?;
         Ok(Effect::Continue)
     }

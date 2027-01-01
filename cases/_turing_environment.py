@@ -25,7 +25,6 @@ from winemu import (
 Import: TypeAlias = tuple[str, Symbol]
 
 _GUEST_DIRECTORY = r"C:\winemu"
-NATIVE_HOST_EXE = Path(__file__).resolve().parents[1] / "build" / "fixtures" / "native_system.exe"
 _INVENTORY = InventoryConfig(wmi=True, tpm=True, setupapi=True, dxgi=True)
 _GUID_NAMESPACE = UUID("06bd0ed0-f713-4da1-95ac-9fbe45a1908f")
 
@@ -286,17 +285,16 @@ class TuringGuestFactory:
     virtual_clock: bool = False
     filesystem: FileSystem | None = None
     raw_system32: bool = False
-    host_exe: Path = NATIVE_HOST_EXE
+    host_exe: Path | None = None
 
-    def load_host(self, emu: Emulator) -> None:
-        """为 DLL 验收先装入真实主映像，提供 PEB.ImageBaseAddress。"""
-        if not self.host_exe.is_file():
-            raise ValueError(
-                f"缺少 guest 宿主 EXE {self.host_exe}，请构建 fixture 或指定 --host-exe"
-            )
+    def load_host(self, emu: Emulator) -> Module:
+        """准备内置会话主映像，保留显式宿主用于比较。"""
+        if self.host_exe is None:
+            return emu.start_session()
         image = emu.load(self.host_exe, initialize=False)
         if image.is_dll:
             raise ValueError("--host-exe 必须是 Windows EXE")
+        return image
 
     def create(self) -> tuple[Emulator, Module]:
         """准备进程环境并装载 SDK，调用方决定何时执行初始化。"""
@@ -304,12 +302,13 @@ class TuringGuestFactory:
             # 测试输入仍可在 guest 中打开，所有 API 路由由 WinEmu 自身决定。
             emu = Emulator(system32=self.system32)
             self.load_host(emu)
+            emu.configure_volume("C:", 64 * 1024 * 1024)
             emu.mount_file(rf"{_GUEST_DIRECTORY}\{self.dll.name}", self.dll.read_bytes())
             if self.filesystem is not None:
                 emu.mount_filesystem(self.filesystem)
             if self.occupant is not None:
                 emu.load(self.occupant)
-            return emu, emu.load(self.dll, initialize=False, base=self.base)
+            return emu, emu.dlopen(self.dll, initialize=False, base=self.base)
         emu = Emulator(
             command_line=rf"{_GUEST_DIRECTORY}\fixture.exe",
             inventory=_INVENTORY,

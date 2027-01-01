@@ -252,9 +252,14 @@ impl Processes {
         }
     }
 
-    /// 为当前 guest 的主令牌分配携带查询权限的句柄。
-    pub fn open_token(&mut self, access: u32) -> u64 {
-        self.insert(Handle::Token(access))
+    /// 在调用方持有进程查询权限时，打开当前 guest 的只读主令牌。
+    pub fn open_token(&mut self, process: u64, access: u32) -> Result<u64, u32> {
+        use crate::token::{READ_CONTROL, TOKEN_QUERY};
+        let process_access = self.current_access(process).ok_or(6_u32)?;
+        if process_access & PROCESS_QUERY == 0 || access & !(TOKEN_QUERY | READ_CONTROL) != 0 {
+            return Err(5);
+        }
+        Ok(self.insert(Handle::Token(access)))
     }
 
     /// 检查句柄是否属于 guest 主令牌，并返回它允许的访问。
