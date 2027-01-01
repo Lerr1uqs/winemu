@@ -1,0 +1,24 @@
+id: pe-load-initialization
+title: Pe Load Initialization
+kind: arch
+priority: P2
+createdAt: '2027-01-02T01:40:18+08:00'
+updatedAt: '2027-01-02T01:41:55+08:00'
+affects:
+- type: component
+  id: pe-loader
+  change: create
+- type: architecture
+  id: winemu
+  change: modify
+baseVersions:
+  architecture:winemu:user-components:
+    ed8eb4c9c87e92c4f41cbd8e6d1764951946442a1c69873c2df527559b226740
+sync:
+  appliedAt: '2027-01-02T01:41:55+08:00'
+  deltaHashes:
+    architecture/winemu.md:
+      ccf71c9291ee5e1fe5bddb64f441c54aefe278218d718a23bba698db5fc16ccf
+    component/pe-loader.md:
+      a28bac9af50ee0fe747465c023b411cb249b851026237c01ccf68488fd735d06
+  historyId: 1ab443ee752b4464b74a99bc4945793b
