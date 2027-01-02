@@ -12,6 +12,7 @@
 - [`guest-debugging`](specs/capability/guest-debugging/spec.md)
 - [`host-diagnostic-logging`](specs/capability/host-diagnostic-logging/spec.md)
 - [`pe-delay-imports`](specs/capability/pe-delay-imports/spec.md)
+- [`syscall-interceptor`](specs/capability/syscall-interceptor/spec.md)
 
 ## Component
 

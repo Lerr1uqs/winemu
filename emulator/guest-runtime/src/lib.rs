@@ -9,6 +9,7 @@ mod loader_state;
 mod native_heap;
 mod process_info;
 mod scheduler;
+mod syscall_interceptor;
 mod tls;
 mod token;
 mod windows;
@@ -153,6 +154,7 @@ pub enum Event {
     Breakpoint(u64),
     InterceptorEnter(u64),
     InterceptorLeave(u64),
+    SyscallInterceptor(u64),
     DebugLimit(u64),
     Watchpoint(MemoryAccess),
 }
@@ -181,6 +183,11 @@ pub enum GuestEvent {
         address: u64,
         service: &'static str,
         status: u64,
+    },
+    SyscallIntercepted {
+        address: u64,
+        service: String,
+        value: u64,
     },
     Breakpoint(u64),
     Interceptor {
@@ -223,6 +230,7 @@ enum Phase {
     Breakpoint,
     Enter,
     Leave,
+    Syscall { address: u64, number: u32 },
     Exited,
 }
 
@@ -300,6 +308,7 @@ pub struct GuestRuntime {
     condition_waits: BTreeMap<u32, windows::sync::ConditionResume>,
     timers: windows::timers::Timers,
     pending_syscall_waits: BTreeMap<u32, (u64, &'static str)>,
+    syscall_interceptors: BTreeMap<u32, usize>,
     pending_command: Option<command::PendingCommand>,
     environment: BTreeMap<String, String>,
     environment_blocks: BTreeMap<u64, bool>,
@@ -365,6 +374,7 @@ impl GuestRuntime {
             condition_waits: BTreeMap::new(),
             timers: windows::timers::Timers::default(),
             pending_syscall_waits: BTreeMap::new(),
+            syscall_interceptors: BTreeMap::new(),
             pending_command: None,
             environment: BTreeMap::new(),
             environment_blocks: BTreeMap::new(),
@@ -856,7 +866,7 @@ impl GuestRuntime {
     pub fn advance(&mut self) -> Result<Event, Error> {
         match self.phase {
             Phase::Idle => return Err(Error::Idle),
-            Phase::Api | Phase::Command | Phase::Enter | Phase::Leave => {
+            Phase::Api | Phase::Command | Phase::Enter | Phase::Leave | Phase::Syscall { .. } => {
                 return Err(Error::PendingCallback);
             }
             Phase::Exited => return Err(Error::Exited),
@@ -1115,7 +1125,20 @@ impl GuestRuntime {
                     self.suspend(None)?;
                 }
                 Stop::Budget(address) => return Err(Error::Budget(address)),
-                Stop::Syscall(address) => self.dispatch_syscall(address)?,
+                Stop::Syscall(address) => {
+                    // 唤醒后的完成端口重试属于同一次 syscall，直接回到内置分派。
+                    if self.pending_syscall_waits.remove(&thread).is_none()
+                        && !self.syscall_interceptors.is_empty()
+                    {
+                        let number = windows::dword(self.cpu.reg(Register::RAX)?);
+                        if self.syscall_interceptors.contains_key(&number) {
+                            self.cpu.set_reg(Register::RIP, address)?;
+                            self.phase = Phase::Syscall { address, number };
+                            return Ok(Event::SyscallInterceptor(u64::from(number)));
+                        }
+                    }
+                    self.dispatch_syscall(address)?;
+                }
                 Stop::Interrupt { vector: 0x29, pc } => {
                     // MSVC 的 fast-fail 通过 RCX 传递原因并立即终止当前 guest 进程。
                     let reason = windows::dword(self.cpu.reg(Register::RCX)?);
@@ -1133,12 +1156,15 @@ impl GuestRuntime {
         }
     }
 
-    /// 在 API 或函数入口回调中按 ABI 读取参数。
+    /// 按当前停点的函数或 syscall ABI 读取参数。
     pub fn argument(&self, index: usize) -> Result<u64, Error> {
-        if !matches!(self.phase, Phase::Api | Phase::Enter) {
-            return Err(Error::Input("当前停点没有调用参数"));
+        match self.phase {
+            Phase::Api | Phase::Enter => abi::argument(&self.cpu, index),
+            Phase::Syscall { .. } => {
+                Ok(winemu_kernel::syscall::syscall_argument(&self.cpu, index)?)
+            }
+            _ => Err(Error::Input("当前停点没有调用参数")),
         }
-        abi::argument(&self.cpu, index)
     }
 
     /// 完成 API 或 Interceptor 回调。入口替换值会沿同一返回路径触发 `on_leave`。
@@ -1402,9 +1428,10 @@ impl GuestRuntime {
         if from != to {
             self.record(GuestEvent::ThreadSwitched { from, to });
         }
-        if let Some((address, service)) = self.pending_syscall_waits.remove(&to)
+        if let Some(&(address, service)) = self.pending_syscall_waits.get(&to)
             && self.cpu.reg(Register::RIP)? != address
         {
+            self.pending_syscall_waits.remove(&to);
             let status = self.cpu.reg(Register::RAX)?;
             log::debug!(target: "winemu.native.syscall", "{service} returned {status:#010x}");
             self.record(GuestEvent::Syscall {

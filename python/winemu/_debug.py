@@ -95,9 +95,12 @@ class DebugSession:
         """请求在下一次调试指令片边界暂停，不访问后端线程状态。"""
         self._pause.set()
 
-    def continue_(self) -> DebugStop:
+    def resume(self) -> DebugStop:
         """从当前现场运行到断点、监视、暂停请求或返回。"""
         return self._advance(step=False)
+
+    # 兼容使用原方法名的调试脚本。
+    continue_ = resume
 
     def step(self) -> DebugStop:
         """执行一条 guest 指令或到达更早发生的调试停点。"""

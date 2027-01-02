@@ -83,6 +83,7 @@ enum StopKind {
     Leave,
     DebugLimit,
     Watchpoint,
+    SyscallInterceptor,
 }
 
 #[pyclass(name = "Stop", module = "winemu._winemu", frozen, get_all)]
@@ -103,6 +104,7 @@ impl From<Event> for PyStop {
             Event::Breakpoint(value) => (StopKind::Breakpoint, value),
             Event::InterceptorEnter(value) => (StopKind::Enter, value),
             Event::InterceptorLeave(value) => (StopKind::Leave, value),
+            Event::SyscallInterceptor(value) => (StopKind::SyscallInterceptor, value),
             Event::DebugLimit(value) => (StopKind::DebugLimit, value),
             Event::Watchpoint(access) => {
                 return Self {
@@ -314,6 +316,39 @@ impl PyRuntime {
         self.0.intercept(address, id).map_err(project)
     }
 
+    /// 从选定的系统资产解析服务号。
+    fn syscall_number(&self, library: &str, name: &str) -> PyResult<u32> {
+        self.0.syscall_number(library, name).map_err(project)
+    }
+
+    /// 绑定 guest 实际执行的 syscall 指令停点。
+    fn intercept_syscall(&mut self, number: u32) -> PyResult<()> {
+        self.0.intercept_syscall(number).map_err(project)
+    }
+
+    /// 移除当前实例的 syscall 拦截。
+    fn remove_syscall_interceptor(&mut self, number: u32) -> PyResult<()> {
+        self.0.remove_syscall_interceptor(number).map_err(project)
+    }
+
+    /// 更新当前 syscall 的寄存器或栈参数。
+    fn change_syscall_argument(&mut self, index: usize, value: u64) -> PyResult<()> {
+        self.0
+            .change_syscall_argument(index, value)
+            .map_err(project)
+    }
+
+    /// 完成替代回复，或将 syscall 交回内置分派。
+    fn complete_syscall_interceptor(
+        &mut self,
+        py: Python<'_>,
+        value: Option<u64>,
+        service: Option<String>,
+    ) -> PyResult<()> {
+        let result = self.0.complete_syscall_interceptor(value, service);
+        self.project_execution(py, result)
+    }
+
     /// 开始限定地址范围的指令追踪。
     fn start_trace(&mut self, start: u64, end: u64, limit: usize) -> PyResult<()> {
         self.0.start_trace(start..end, limit).map_err(project)
@@ -383,6 +418,16 @@ impl PyRuntime {
                         Some(address),
                         Some(service.to_owned()),
                         Some(status),
+                    ),
+                    GuestEvent::SyscallIntercepted {
+                        address,
+                        service,
+                        value,
+                    } => (
+                        "syscall_intercepted",
+                        Some(address),
+                        Some(service),
+                        Some(value),
                     ),
                     GuestEvent::Breakpoint(address) => ("breakpoint", Some(address), None, None),
                     GuestEvent::Interceptor { address, entering } => (
@@ -607,13 +652,13 @@ impl PyRuntime {
     /// 驱动 guest 到下一个 Python 停点。
     fn advance(&mut self, py: Python<'_>) -> PyResult<PyStop> {
         let result = self.0.advance();
-        self.project_execution(py, result)
+        self.project_execution(py, result.map(PyStop::from))
     }
 
     /// 驱动调试执行，单步或在有界指令片后返回 Python。
     fn advance_debug(&mut self, py: Python<'_>, step: bool) -> PyResult<PyStop> {
         let result = self.0.advance_debug(step);
-        self.project_execution(py, result)
+        self.project_execution(py, result.map(PyStop::from))
     }
 
     /// 获取函数入口参数。
@@ -662,8 +707,8 @@ impl PyRuntime {
 
 impl PyRuntime {
     /// 在错误交给 Python 之前采集仍停在故障现场的 guest 状态。
-    fn project_execution(&self, py: Python<'_>, result: Result<Event, Error>) -> PyResult<PyStop> {
-        result.map(PyStop::from).map_err(|error| {
+    fn project_execution<T>(&self, py: Python<'_>, result: Result<T, Error>) -> PyResult<T> {
+        result.map_err(|error| {
             let snapshot = self.0.debug_snapshot(Some(&error)).ok();
             let error = project(error);
             if let Some(snapshot) = snapshot {

@@ -1,6 +1,6 @@
 """Windows x64 PE 执行、补环境及观测接口。"""
 
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -10,6 +10,7 @@ from typing import Literal, TypeAlias
 from uuid import UUID
 
 from ._debug import DebugSession, DebugStop, GuestSnapshot, MemoryAccess, StackFrame
+from ._syscall import BoundSyscall, SyscallContext, SyscallDeclaration, SyscallHook
 from ._winemu import EventRecord, Instruction, Module, NativeRuntime, Stop, StopKind, WinEmuError
 from .certificates import Certificates
 from .com import ComServers, GuidProvider
@@ -178,12 +179,87 @@ class Trace:
 
 
 class Interceptor:
-    """以 Windows x64 整数调用约定拦截函数。"""
+    """拦截 x64 函数与原生系统调用。"""
 
     def __init__(self, native: NativeRuntime):
         """持有原生入口编号及其脚本回调。"""
         self._native = native
         self._hooks: list[_Hooks] = []
+        self._syscalls: dict[int, dict[int, BoundSyscall]] = {}
+        self._next_syscall = 0
+
+    @staticmethod
+    def syscall(
+        name: str, *, library: str = "ntdll.dll",
+    ) -> Callable[[SyscallHook], SyscallHook]:
+        """声明当前 System32 的具名 syscall，回调签名决定参数数量。"""
+        if not isinstance(name, str) or not name or "\0" in name:
+            raise ValueError("syscall name 必须是非空导出名")
+        if library not in ("ntdll.dll", "win32u.dll"):
+            raise ValueError("syscall library 必须是 ntdll.dll 或 win32u.dll")
+        return SyscallDeclaration.decorator(name, library, None)
+
+    @staticmethod
+    def raw_syscall(number: int, argc: int) -> Callable[[SyscallHook], SyscallHook]:
+        """按明确的 DWORD 服务号与参数数量声明 syscall。"""
+        if type(number) is not int or not 0 <= number <= 0xFFFF_FFFF:
+            raise ValueError("raw_syscall number 必须是无符号 32 位整数")
+        if type(argc) is not int or argc < 0:
+            raise ValueError("raw_syscall argc 必须是非负整数")
+        return SyscallDeclaration.decorator(number, "", argc)
+
+    def register(self, callbacks: Sequence[SyscallHook]) -> list[int]:
+        """将一批已声明的 syscall 回调绑定到当前 guest，返回可移除的句柄。"""
+        pending: list[BoundSyscall] = []
+        for callback in callbacks:
+            declaration = getattr(callback, "_winemu_syscall", None)
+            if not isinstance(declaration, SyscallDeclaration):
+                raise TypeError("interceptor.register 需要已声明的 syscall 回调")
+            target = declaration.target
+            name = target if isinstance(target, str) else None
+            number = target if isinstance(target, int) else self._native.syscall_number(
+                declaration.library, target,
+            )
+            pending.append(BoundSyscall(callback, number, name, declaration.argc))
+        handles = []
+        for hook in pending:
+            handle = self._next_syscall
+            self._native.intercept_syscall(hook.number)
+            self._syscalls.setdefault(hook.number, {})[handle] = hook
+            self._next_syscall += 1
+            handles.append(handle)
+        return handles
+
+    def remove(self, handle_or_callback: int | SyscallHook) -> bool:
+        """移除当前 guest 上的 syscall 回调，返回是否找到注册项。"""
+        for number, callbacks in self._syscalls.items():
+            for handle, hook in callbacks.items():
+                if handle == handle_or_callback or hook.callback is handle_or_callback:
+                    self._native.remove_syscall_interceptor(number)
+                    del callbacks[handle]
+                    if not callbacks:
+                        del self._syscalls[number]
+                    return True
+        return False
+
+    def clear(self, number: int | None = None) -> None:
+        """移除指定 syscall 号或当前实例的全部 syscall 拦截。"""
+        handles = [
+            handle for current, callbacks in self._syscalls.items()
+            if number is None or number == current
+            for handle in callbacks
+        ]
+        for handle in handles:
+            self.remove(handle)
+
+    def _call_syscall(self, number: int) -> None:
+        """按注册顺序尝试回调，首个接管结果负责恢复 guest。"""
+        for hook in self._syscalls[number].values():
+            result = hook.invoke(self._native)
+            if result is not None:
+                self._native.complete_syscall_interceptor(result, hook.name)
+                return
+        self._native.complete_syscall_interceptor(None, None)
 
     def attach(
         self,
@@ -584,6 +660,9 @@ class Emulator:
 
     def _dispatch_callback(self, stop: Stop) -> None:
         """让普通执行和调试执行共享断点、API 和 Interceptor 回调。"""
+        if stop.kind == StopKind.SyscallInterceptor:
+            self.interceptor._call_syscall(stop.value)
+            return
         context = CallContext(self._native, self._invoke_nested)
         if stop.kind == StopKind.Breakpoint:
             callback = self._breakpoints.get(stop.value)
@@ -615,5 +694,5 @@ __all__ = [
     "CallContext", "CommandRequest", "CommandResult", "Emulator", "EventLogEntry", "EventRecord", "Hive", "Instruction",
     "Interceptor", "InventoryConfig", "Module", "ProcessExited", "Protection", "RegistryType", "Service", "Trace",
     "VirtualProcess", "WinEmuError", "FileSystem",
-    "DebugSession", "DebugStop", "GuestSnapshot", "MemoryAccess", "StackFrame",
+    "DebugSession", "DebugStop", "GuestSnapshot", "MemoryAccess", "StackFrame", "SyscallContext",
 ]

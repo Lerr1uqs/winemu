@@ -501,7 +501,12 @@ impl SyscallTable {
     fn service_number(cpu: &Machine, entry: u64) -> Result<u32, Error> {
         let mut thunk = [0; 8];
         cpu.read(entry, &mut thunk)?;
-        let [0x4c, 0x8b, 0xd1, 0xb8, a, b, c, d] = thunk else {
+        Self::decode_service_number(&thunk)
+    }
+
+    /// 从导出 thunk 的序言读取 x64 服务号。
+    pub fn decode_service_number(thunk: &[u8]) -> Result<u32, Error> {
+        let [0x4c, 0x8b, 0xd1, 0xb8, a, b, c, d, ..] = *thunk else {
             return Err(Error::UnsupportedSyscallEntry);
         };
         Ok(u32::from_le_bytes([a, b, c, d]))
@@ -794,22 +799,54 @@ struct Call<'a> {
     cpu: &'a mut Machine,
 }
 
-impl Call<'_> {
-    /// syscall 的首参数在 R10，后续参数沿用寄存器和用户栈约定。
-    fn argument(&self, index: usize) -> Result<u64, Error> {
+/// 参数既可在系统调用寄存器中，也可在用户栈的参数区。
+enum ArgumentSlot {
+    Register(Register),
+    Stack(u64),
+}
+
+impl ArgumentSlot {
+    /// 内置服务与脚本共用 Windows x64 syscall ABI 的参数定位。
+    fn at(cpu: &Machine, index: usize) -> Result<Self, Error> {
         let registers = [Register::R10, Register::RDX, Register::R8, Register::R9];
         if let Some(&register) = registers.get(index) {
-            return Ok(self.cpu.reg(register)?);
+            return Ok(Self::Register(register));
         }
-        let sp = self.cpu.reg(Register::RSP)?;
+        let sp = cpu.reg(Register::RSP)?;
         let address = ((index - registers.len()) as u64)
             .checked_mul(8)
             .and_then(|offset| offset.checked_add(40))
             .and_then(|offset| sp.checked_add(offset))
             .ok_or(Error::SyscallArgument)?;
-        let mut bytes = [0; 8];
-        self.cpu.read(address, &mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
+        Ok(Self::Stack(address))
+    }
+}
+
+/// 读取实际 syscall 的寄存器或栈参数。
+pub fn syscall_argument(cpu: &Machine, index: usize) -> Result<u64, Error> {
+    match ArgumentSlot::at(cpu, index)? {
+        ArgumentSlot::Register(register) => Ok(cpu.reg(register)?),
+        ArgumentSlot::Stack(address) => {
+            let mut bytes = [0; 8];
+            cpu.read(address, &mut bytes)?;
+            Ok(u64::from_le_bytes(bytes))
+        }
+    }
+}
+
+/// 将脚本修改写回实际参数槽，供后续回调和内置分派读取。
+pub fn set_syscall_argument(cpu: &mut Machine, index: usize, value: u64) -> Result<(), Error> {
+    match ArgumentSlot::at(cpu, index)? {
+        ArgumentSlot::Register(register) => cpu.set_reg(register, value)?,
+        ArgumentSlot::Stack(address) => cpu.write(address, &value.to_le_bytes())?,
+    }
+    Ok(())
+}
+
+impl Call<'_> {
+    /// syscall 的首参数在 R10，后续参数沿用寄存器和用户栈约定。
+    fn argument(&self, index: usize) -> Result<u64, Error> {
+        syscall_argument(self.cpu, index)
     }
 
     /// 读取 x64 OBJECT_ATTRIBUTES 中的根句柄和对象路径。

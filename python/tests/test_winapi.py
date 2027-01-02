@@ -8,7 +8,7 @@ from struct import pack, unpack
 
 import pytest
 
-from winemu import CallContext, Emulator, GuestSnapshot, Hive, InventoryConfig, ProcessExited, Protection, VirtualProcess, WinEmuError
+from winemu import CallContext, Emulator, GuestSnapshot, Hive, Interceptor, InventoryConfig, ProcessExited, Protection, SyscallContext, VirtualProcess, WinEmuError
 from winemu._native_heap import heap_evidence
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -755,7 +755,7 @@ def test_native_threadpool_reads_peb_loader_state() -> None:
     allocate_wait = emu.resolve("ntdll.dll", "TpAllocWait")
     callback = emu.resolve("ntdll.dll", "RtlDllShutdownInProgress")
     session = emu.debug_call(allocate_wait, scratch, callback, 0, 0)
-    stop = session.continue_()
+    stop = session.resume()
     assert stop.reason == "watchpoint" and stop.access is not None
     assert (stop.access.kind, stop.access.address, stop.access.size) == ("read", shutdown, 1)
     session.cancel()
@@ -808,6 +808,115 @@ def test_native_processor_groups_match_shared_data() -> None:
     assert emu.call(query_map, 55, data + 16, 24, data + 4) == 0
     assert emu.read(data + 4, 4) == pack("<I", 24)
     assert emu.read(data + 16, 24) == pack("<I4xQH6x", 0, 1, 0)
+
+
+def test_syscall_interceptor_replaces_and_falls_back() -> None:
+    """[TEST] 原版 NT thunk 按条件接管或回落，删除后恢复原版行为。"""
+    emu = Emulator()
+    address = emu.resolve("ntdll.dll", "NtQueryPerformanceCounter")
+    data = emu.allocate(16)
+    observed: list[int] = []
+
+    @Interceptor.syscall("NtQueryPerformanceCounter")
+    def counter(ctx: SyscallContext, output: int, frequency: int) -> bool:
+        assert ctx.name == "NtQueryPerformanceCounter"
+        assert ctx.reg("r10") == output
+        observed.append(frequency)
+        if not frequency:
+            return False
+        ctx.write(output, pack("<Q", 1234))
+        ctx.write(frequency, pack("<Q", 5678))
+        ctx.set_retval(0)
+        return True
+
+    (handle,) = emu.interceptor.register([counter])
+    emu.take_events()
+    assert emu.call(address, data, data + 8) == 0
+    assert unpack("<QQ", emu.read(data, 16)) == (1234, 5678)
+    assert emu.call(address, data, 0) == 0
+    events, _ = emu.take_events()
+    assert [(event.kind, event.value) for event in events if event.name == "NtQueryPerformanceCounter"] == [
+        ("syscall_intercepted", 0), ("syscall", 0),
+    ]
+    assert observed == [data + 8, 0]
+    assert emu.interceptor.remove(handle)
+    assert not emu.interceptor.remove(counter)
+    assert emu.call(address, data, data + 8) == 0
+    assert unpack("<Q", emu.read(data + 8, 8)) == (10_000_000,)
+    assert observed == [data + 8, 0]
+
+
+def test_raw_syscall_interceptor_handles_unknown_number_in_debugger() -> None:
+    """[TEST] 未内置的编号可接管，栈参数与原版寄存器 ABI 一致。"""
+    emu = Emulator()
+    number = 0x7FFFFFFE
+    code = emu.allocate(4096)
+    # mov r10, rcx; xor ecx, ecx; mov eax, number; syscall; ret
+    emu.write(code, bytes.fromhex("4c8bd131c9b8") + pack("<I", number) + bytes.fromhex("0f05c3"))
+    emu.protect(code, 4096, Protection.READ_EXECUTE)
+
+    @Interceptor.raw_syscall(number, 6)
+    def prepare(ctx: SyscallContext, a: int, b: int, c: int, d: int, e: int, f: int) -> bool:
+        assert (a, b, c, d, e, f) == (1, 2, 3, 4, 5, 6)
+        ctx.set_arg(0, 10)
+        ctx.set_arg(5, 60)
+        return False
+
+    @Interceptor.raw_syscall(number, 6)
+    def raw(ctx: SyscallContext, a: int, b: int, c: int, d: int, e: int, f: int) -> bool:
+        assert ctx.number == number and ctx.reg("rcx") == 0
+        assert ctx.snapshot().registers["rip"] == code + 10
+        assert (a, b, c, d, e, f) == (10, 2, 3, 4, 5, 60)
+        ctx.set_retval(0x123456789ABCDEF0)
+        return True
+
+    @Interceptor.raw_syscall(number, 0)
+    def unreachable(_ctx: SyscallContext) -> bool:
+        pytest.fail("首个接管之后不应运行剩余回调")
+
+    emu.interceptor.register([prepare, raw, unreachable])
+    assert emu.debug_call(code, 1, 2, 3, 4, 5, 6).resume().result == 0x123456789ABCDEF0
+    emu.interceptor.clear(number)
+    with pytest.raises(WinEmuError, match="0x7ffffffe"):
+        emu.call(code)
+
+
+def test_syscall_interceptor_resolves_win32u_before_mapping() -> None:
+    """[TEST] 按当前 System32 的 win32u 名称提前注册，保留实际映像装载流程。"""
+    emu = Emulator()
+    window = emu.system32 / "win32u.dll"
+    if not window.is_file():
+        pytest.skip("需要完整 System32 的原版 win32u.dll")
+    assert all(module.name != "win32u.dll" for module in emu.modules)
+
+    @Interceptor.syscall("NtUserGetThreadDesktop", library="win32u.dll")
+    def desktop(ctx: SyscallContext, tid: int) -> bool:
+        assert ctx.reg("r10") == tid
+        ctx.set_retval(0x1234)
+        return True
+
+    emu.interceptor.register([desktop])
+    library = emu.dlopen(window)
+    assert emu.call(emu.resolve(library, "NtUserGetThreadDesktop"), 4243) == 0x1234
+
+
+def test_syscall_interceptor_requires_replacement_value() -> None:
+    """[TEST] 回调声明与接管结果在边界校验，异常保留 syscall 现场。"""
+    emu = Emulator()
+
+    with pytest.raises(TypeError, match="2 个 syscall 参数"):
+        Interceptor.raw_syscall(10, 2)(lambda _ctx, _param: False)
+
+    @Interceptor.syscall("NtQueryPerformanceCounter")
+    def no_value(_ctx: SyscallContext, _output: int, _frequency: int) -> bool:
+        return True
+
+    emu.interceptor.register([no_value])
+    address = emu.resolve("ntdll.dll", "NtQueryPerformanceCounter")
+    with pytest.raises(ValueError, match="set_retval") as failure:
+        emu.call(address, 0, 0)
+    snapshot = GuestSnapshot.from_error(failure.value)
+    assert snapshot and emu.read(snapshot.registers["rip"], 2) == b"\x0f\x05"
 
 
 def test_native_completion_ports_and_wait_packet_lifetime() -> None:
@@ -876,7 +985,19 @@ def test_native_timer2_publishes_wait_completion() -> None:
     timeout = data + 88
     emu.write(timeout, pack("<q", -300_000))
     assert emu.call(associate, packet, port, timer, 21, 22, 0, 23, already) == 0
+    observed_timeouts: list[int] = []
+
+    @Interceptor.syscall("NtRemoveIoCompletion")
+    def observe(
+        ctx: SyscallContext, _port: int, _key: int, _context: int, _status: int, deadline: int,
+    ) -> bool:
+        observed_timeouts.append(unpack("<q", ctx.read(deadline, 8))[0])
+        return False
+
+    emu.interceptor.register([observe])
     assert emu.call(remove, port, key, context, result, timeout) == 0
+    assert observed_timeouts == [-300_000]
+    assert emu.interceptor.remove(observe)
     assert unpack("<QQI4xQ", emu.read(key, 32)) == (21, 22, 0, 23)
 
     # 取消待处理的绑定及周期定时器后，等待不会向端口投递。
@@ -1134,26 +1255,27 @@ def test_guest_debug_control_and_unwind(native_integration: tuple[Emulator, Path
     assert session.stop.reason == "entry"
     assert session.stop.snapshot is not None and session.stop.snapshot.registers["rip"] == entry
     session.request_pause()
-    assert session.continue_().reason == "pause"
+    assert session.resume().reason == "pause"
     stepped = session.step()
     assert stepped.reason == "step"
     assert stepped.snapshot is not None and stepped.snapshot.registers["rip"] > entry
-    assert session.continue_().reason == "breakpoint"
+    assert session.resume().reason == "breakpoint"
     assert callback_frames == ["DebugLeaf", "DebugEntry"]
     assert emu.remove_breakpoint(leaf)
     assert not emu.remove_breakpoint(leaf)
-    read = session.continue_()
+    read = session.resume()
     assert read.reason == "watchpoint" and read.access is not None
     assert (read.access.kind, read.access.address, read.access.pc, read.access.size) == (
         "read", address, leaf, 8,
     )
-    write = session.continue_()
+    write = session.resume()
     assert write.reason == "watchpoint" and write.access is not None
     assert (write.access.kind, write.access.address, write.access.size) == ("write", address, 8)
     assert emu.read(address, 8) == pack("<Q", 1)
     assert emu.remove_watchpoint(watch)
     assert not emu.remove_watchpoint(watch)
-    assert session.continue_().result == 7
+    assert session.resume().result == 7
+    # 旧脚本使用的入口也能恢复同一类调用。
     assert emu.debug_call(entry, address).continue_().result == 8
 
     with pytest.raises(WinEmuError, match="READ_UNMAPPED") as caught:

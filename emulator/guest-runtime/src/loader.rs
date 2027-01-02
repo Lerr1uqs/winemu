@@ -159,6 +159,15 @@ impl Modules {
         self.images.get(name).map(|image| image.module.base)
     }
 
+    /// 从映像账本读取实际导出入口，供直接读取原版指令的功能使用。
+    pub(crate) fn direct_export(&self, library: &str, symbol: &Symbol) -> Option<u64> {
+        let image = self.images.get(library)?;
+        let Export::Address(rva) = image.exports.get(symbol)? else {
+            return None;
+        };
+        Some(image.module.base + u64::from(*rva))
+    }
+
     /// 判断页范围是否完整落在同一个已装载映像的预留范围内。
     pub(crate) fn contains_range(&self, start: u64, end: u64) -> bool {
         self.images.values().any(|image| {

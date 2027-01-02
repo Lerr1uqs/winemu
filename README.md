@@ -166,6 +166,12 @@ events, dropped = emu.take_events()
 
 API hook 里的 `ctx.call` 会在 Unicorn 停止后开启另一段执行。调用原 Interceptor 对应的函数时用 `ctx.call_original`。这会跳过本次入口拦截，允许回调先拿到原函数结果，再决定是否替代外层调用。
 
+## 拦截原生系统调用
+
+`Interceptor.syscall("NtQueryPerformanceCounter")` 按当前 System32 的导出绑定。Win32k 服务可指定 `library="win32u.dll"`。已知实际服务号的脚本也可用 `Interceptor.raw_syscall(number, argc)`。声明回调后，用 `emu.interceptor.register([callback])` 安装到当前实例。
+
+回调收到 `SyscallContext` 和实际参数，可以读写 guest 内存，也可以用 `ctx.set_arg()` 修改参数。返回 `False` 会继续尝试同号回调或运行内置实现。返回 `True` 前用 `ctx.set_retval()` 设置替代结果。用注册句柄或回调调用 `emu.interceptor.remove()` 即可移除。[完整用例](cases/syscall_interceptor.py)
+
 ## 拦截 guest 命令
 
 `CreateProcessA/W` 和 `WinExec` 在 Win32 入口暂停，再将原始 guest 命令行交给脚本。脚本可以返回退出码、标准输出、标准错误或 Windows 启动错误。进程和管道句柄属于 guest，支持等待、退出码查询及同步读取重定向结果。
@@ -256,7 +262,7 @@ uv run python cases/public_dll.py --system32 /path/to/System32 --sample sqlite -
 
 ## 调试和宿主日志
 
-`emu.debug_call(address, *args)` 在函数入口建立调试会话，`emu.debug_run(module)` 用于 EXE。用 `session.step()`、`session.continue_()` 执行，用 `session.request_pause()` 请求暂停。可以用 `emu.breakpoint(address)` 和 `emu.watchpoint(address, size)` 设置停点，随后分别调用 `remove_breakpoint` 和 `remove_watchpoint` 移除。内存监视在访问指令执行后返回访问记录和当前线程快照。
+`emu.debug_call(address, *args)` 在函数入口建立调试会话，`emu.debug_run(module)` 用于 EXE。用 `session.step()` 单步，`session.resume()` 恢复执行，`session.request_pause()` 请求暂停。可以用 `emu.breakpoint(address)` 和 `emu.watchpoint(address, size)` 设置停点，随后分别调用 `remove_breakpoint` 和 `remove_watchpoint` 移除。内存监视在访问指令执行后返回访问记录和当前线程快照。
 
 ```bash
 uv run python cases/native_integration.py --system32 /path/to/System32 --fault -m

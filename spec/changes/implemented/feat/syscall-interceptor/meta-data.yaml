@@ -1,0 +1,16 @@
+id: syscall-interceptor
+title: Syscall Interceptor
+kind: feat
+priority: P2
+createdAt: '2027-01-02T13:44:46+08:00'
+updatedAt: '2027-01-02T13:54:58+08:00'
+affects:
+- type: capability
+  id: syscall-interceptor
+  change: create
+sync:
+  appliedAt: '2027-01-02T13:54:58+08:00'
+  deltaHashes:
+    capability/syscall-interceptor.md:
+      71169cfbff81e47b883598075bed8ce90c50066942622c727295223e07f2fbea
+  historyId: bf739302348d4c3cba855aa78be0e2d7

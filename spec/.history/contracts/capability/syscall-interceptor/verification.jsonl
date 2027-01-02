@@ -1,0 +1,1 @@
+{"idx": 1, "action": "add", "date": "2027-01-02 13:54:58+08:00", "changeId": "syscall-interceptor", "source": "sync", "title": "验收", "content": "`cases/syscall_interceptor.py` 使用同一个原版 NT 导出触发替代回复和内置回复，报告记录两种事件。测试覆盖 win32u 提前绑定、未知服务号、回调链、寄存器和栈参数、取消注册及错误现场。完成端口通过原版等待和定时器验证恢复执行时不会再次拦截。", "historyId": "bf739302348d4c3cba855aa78be0e2d7"}
